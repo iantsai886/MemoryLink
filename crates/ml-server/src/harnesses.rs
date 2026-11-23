@@ -343,6 +343,45 @@ pub fn install_harness(
     std::fs::write(&spec.config_path, serde_json::to_string_pretty(&root)?)?;
 
     if spec.id == "antigravity" || spec.id == "gemini" {
+        // Also wire ~/.gemini/config/mcp_config.json (used by Gemini Desktop App!)
+        let gemini_desktop_cfg = user_home()
+            .join(".gemini")
+            .join("config")
+            .join("mcp_config.json");
+        if let Some(parent) = gemini_desktop_cfg.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if gemini_desktop_cfg.exists() {
+            let bak = gemini_desktop_cfg.with_extension("json.memorylink.bak");
+            let _ = std::fs::copy(&gemini_desktop_cfg, &bak);
+        }
+        let mut g_root: Value = std::fs::read_to_string(&gemini_desktop_cfg)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| json!({}));
+        if !g_root.is_object() {
+            g_root = json!({});
+        }
+        if let Some(map) = g_root
+            .as_object_mut()
+            .unwrap()
+            .entry("mcpServers")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+        {
+            map.insert(
+                "memorylink".to_string(),
+                json!({
+                    "command": mcp_bin,
+                    "args": ["mcp", "--vault", vault_str]
+                }),
+            );
+        }
+        let _ = std::fs::write(
+            &gemini_desktop_cfg,
+            serde_json::to_string_pretty(&g_root).unwrap_or_default(),
+        );
+
         let skill_dir = user_home()
             .join(".gemini")
             .join("config")
