@@ -705,9 +705,20 @@ export default function App() {
                     </div>
                     <button
                       className={h.connected ? "btn-sm" : "btn-primary btn-sm"}
-                      onClick={() => handleInstallHarness(h.id)}
+                      onClick={() => {
+                        if (h.transport === "http-mcp") {
+                          navigator.clipboard.writeText("http://127.0.0.1:3456/mcp");
+                          notify("Copied ChatGPT HTTP MCP URL: http://127.0.0.1:3456/mcp");
+                        } else {
+                          handleInstallHarness(h.id);
+                        }
+                      }}
                     >
-                      {h.connected ? "Reconnect" : "1-Click Connect"}
+                      {h.transport === "http-mcp"
+                        ? "Copy MCP URL"
+                        : h.connected
+                        ? "Reconnect"
+                        : "1-Click Connect"}
                     </button>
                   </div>
                 ))}
@@ -717,14 +728,14 @@ export default function App() {
               <div className="list" style={{ marginBottom: 14 }}>
                 <div className="list-row">
                   <div>
-                    <strong>Say: "close loop"</strong>
+                    <strong>Say: "memorylink close loop" (or "close loop")</strong>
                     <div className="muted">Saves session + extracts skills/knowledge + auto-links in 1 shot.</div>
                   </div>
                 </div>
                 <div className="list-row">
                   <div>
-                    <strong>Say: "load brain" / "remember this" / "handoff to Claude"</strong>
-                    <div className="muted">Recalls context, saves learnings, or passes tasks between AIs.</div>
+                    <strong>Say: "load memorylink" / "memorylink remember" / "undo memorylink"</strong>
+                    <div className="muted">Distinct from BrainLink — recalls context, saves learnings, or reverts in 1 click.</div>
                   </div>
                 </div>
               </div>

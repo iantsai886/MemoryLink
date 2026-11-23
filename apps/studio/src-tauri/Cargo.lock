@@ -2093,6 +2093,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ml-mcp"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "ml-core",
+ "ml-graph",
+ "ml-ingest",
+ "ml-search",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ml-search"
 version = "0.2.0"
 dependencies = [
@@ -2111,6 +2124,7 @@ dependencies = [
  "ml-core",
  "ml-graph",
  "ml-ingest",
+ "ml-mcp",
  "ml-search",
  "serde",
  "serde_json",

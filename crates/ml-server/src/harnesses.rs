@@ -9,6 +9,7 @@ pub struct HarnessStatus {
     pub installed: bool,
     pub connected: bool,
     pub config_path: String,
+    pub transport: String, // "stdio-json" | "stdio-toml" | "http-mcp"
     pub note: String,
 }
 
@@ -26,6 +27,7 @@ struct HarnessSpec {
     name: &'static str,
     detect_dir: PathBuf,
     config_path: PathBuf,
+    transport: &'static str,
     note: &'static str,
 }
 
@@ -60,22 +62,78 @@ fn claude_desktop_dir() -> PathBuf {
     }
 }
 
+fn detect_chatgpt_desktop_path() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let pkgs = PathBuf::from(&local).join("Packages");
+            if let Ok(entries) = std::fs::read_dir(&pkgs) {
+                for e in entries.flatten() {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if name.starts_with("OpenAI.ChatGPT-Desktop") {
+                        return e.path();
+                    }
+                }
+            }
+            let prog = PathBuf::from(&local).join("Programs").join("ChatGPT");
+            if prog.exists() {
+                return prog;
+            }
+        }
+        user_home()
+            .join("AppData")
+            .join("Local")
+            .join("Packages")
+            .join("OpenAI.ChatGPT-Desktop")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        PathBuf::from("/Applications/ChatGPT.app")
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        user_home().join(".config").join("chatgpt")
+    }
+}
+
 fn specs() -> Vec<HarnessSpec> {
     let home = user_home();
     let claude_dir = claude_desktop_dir();
+    let chatgpt_dir = detect_chatgpt_desktop_path();
     vec![
         HarnessSpec {
             id: "antigravity",
             name: "Google Antigravity",
             detect_dir: home.join(".gemini").join("antigravity"),
-            config_path: home.join(".gemini").join("antigravity").join("mcp_config.json"),
+            config_path: home
+                .join(".gemini")
+                .join("antigravity")
+                .join("mcp_config.json"),
+            transport: "stdio-json",
             note: "Restart Antigravity or reload MCP servers after connecting.",
+        },
+        HarnessSpec {
+            id: "chatgpt-codex",
+            name: "ChatGPT Codex CLI",
+            detect_dir: home.join(".codex"),
+            config_path: home.join(".codex").join("config.toml"),
+            transport: "stdio-toml",
+            note: "Start a new `codex` session after connecting.",
+        },
+        HarnessSpec {
+            id: "chatgpt-desktop",
+            name: "ChatGPT Desktop & Web",
+            detect_dir: chatgpt_dir,
+            config_path: PathBuf::from("http://127.0.0.1:3456/mcp"),
+            transport: "http-mcp",
+            note: "In ChatGPT Settings -> Apps & Connectors -> Add MCP URL: http://127.0.0.1:3456/mcp (or tunnel via ngrok/cloudflared for web).",
         },
         HarnessSpec {
             id: "claude-desktop",
             name: "Claude Desktop",
             detect_dir: claude_dir.clone(),
             config_path: claude_dir.join("claude_desktop_config.json"),
+            transport: "stdio-json",
             note: "Restart Claude Desktop after connecting.",
         },
         HarnessSpec {
@@ -83,6 +141,7 @@ fn specs() -> Vec<HarnessSpec> {
             name: "Claude Code CLI",
             detect_dir: home.join(".claude"),
             config_path: home.join(".claude.json"),
+            transport: "stdio-json",
             note: "Start a new `claude` session after connecting.",
         },
         HarnessSpec {
@@ -90,6 +149,7 @@ fn specs() -> Vec<HarnessSpec> {
             name: "Cursor IDE",
             detect_dir: home.join(".cursor"),
             config_path: home.join(".cursor").join("mcp.json"),
+            transport: "stdio-json",
             note: "Reload Cursor MCP tools in Settings -> MCP.",
         },
         HarnessSpec {
@@ -100,35 +160,49 @@ fn specs() -> Vec<HarnessSpec> {
                 .join(".codeium")
                 .join("windsurf")
                 .join("mcp_config.json"),
+            transport: "stdio-json",
             note: "Refresh MCP servers in Windsurf settings.",
         },
     ]
 }
 
-fn is_memorylink_configured(config_path: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(config_path) else {
-        return false;
-    };
-    let Ok(val) = serde_json::from_str::<Value>(&text) else {
-        return false;
-    };
-    val.get("mcpServers")
-        .and_then(|s| s.get("memorylink"))
-        .is_some()
+fn is_memorylink_configured(spec: &HarnessSpec) -> bool {
+    match spec.transport {
+        "http-mcp" => true, // Built-in HTTP /mcp endpoint is always live while Studio runs
+        "stdio-toml" => std::fs::read_to_string(&spec.config_path)
+            .map(|t| t.contains("[mcp_servers.memorylink]"))
+            .unwrap_or(false),
+        _ => {
+            let Ok(text) = std::fs::read_to_string(&spec.config_path) else {
+                return false;
+            };
+            let Ok(val) = serde_json::from_str::<Value>(&text) else {
+                return false;
+            };
+            val.get("mcpServers")
+                .and_then(|s| s.get("memorylink"))
+                .is_some()
+        }
+    }
 }
 
 pub fn scan_harnesses() -> Vec<HarnessStatus> {
     specs()
         .into_iter()
         .map(|s| {
-            let installed = s.detect_dir.exists() || s.config_path.exists();
-            let connected = is_memorylink_configured(&s.config_path);
+            let installed = if s.transport == "http-mcp" {
+                s.detect_dir.exists()
+            } else {
+                s.detect_dir.exists() || s.config_path.exists()
+            };
+            let connected = is_memorylink_configured(&s);
             HarnessStatus {
                 id: s.id.to_string(),
                 name: s.name.to_string(),
                 installed,
                 connected,
                 config_path: s.config_path.to_string_lossy().to_string(),
+                transport: s.transport.to_string(),
                 note: s.note.to_string(),
             }
         })
@@ -164,11 +238,65 @@ pub fn install_harness(
         .find(|s| s.id == harness_id)
         .ok_or_else(|| anyhow::anyhow!("Unknown AI harness '{}'", harness_id))?;
 
+    if spec.transport == "http-mcp" {
+        return Ok(InstallResult {
+            id: spec.id.to_string(),
+            name: spec.name.to_string(),
+            config_path: "http://127.0.0.1:3456/mcp".to_string(),
+            backup_path: None,
+            message: format!("HTTP MCP endpoint is live at http://127.0.0.1:3456/mcp! {}", spec.note),
+        });
+    }
+
     if let Some(parent) = spec.config_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
 
-    // Create a safety backup if the config file already exists
+    let mcp_bin = resolve_mcp_binary(base_dir);
+    let vault_str = vault_path.to_string_lossy().to_string();
+
+    // Handle TOML config (ChatGPT Codex CLI: ~/.codex/config.toml)
+    if spec.transport == "stdio-toml" {
+        let backup_path = if spec.config_path.exists() {
+            let bak = spec.config_path.with_extension("toml.memorylink.bak");
+            let _ = std::fs::copy(&spec.config_path, &bak);
+            Some(bak.to_string_lossy().to_string())
+        } else {
+            None
+        };
+
+        let existing = std::fs::read_to_string(&spec.config_path).unwrap_or_default();
+        let bin_escaped = mcp_bin.replace('\\', "\\\\");
+        let vault_escaped = vault_str.replace('\\', "\\\\");
+        let block = format!(
+            "\n# Added by MemoryLink\n[mcp_servers.memorylink]\ncommand = \"{}\"\nargs = [\"mcp\", \"--vault\", \"{}\"]\n",
+            bin_escaped, vault_escaped
+        );
+
+        let updated = if let Some(idx) = existing.find("[mcp_servers.memorylink]") {
+            // Replace existing memorylink section up to the next [section] header or EOF
+            let before = existing[..idx].trim_end();
+            let after_start = existing[idx + "[mcp_servers.memorylink]".len()..]
+                .find("\n[")
+                .map(|off| idx + "[mcp_servers.memorylink]".len() + off)
+                .unwrap_or(existing.len());
+            let after = &existing[after_start..];
+            format!("{}\n{}{}", before, block, after)
+        } else {
+            format!("{}{}", existing.trim_end(), block)
+        };
+
+        std::fs::write(&spec.config_path, updated)?;
+        return Ok(InstallResult {
+            id: spec.id.to_string(),
+            name: spec.name.to_string(),
+            config_path: spec.config_path.to_string_lossy().to_string(),
+            backup_path,
+            message: format!("Connected {} to MemoryLink! {}", spec.name, spec.note),
+        });
+    }
+
+    // Handle JSON configs (Antigravity, Claude Desktop, Claude Code, Cursor, Windsurf)
     let backup_path = if spec.config_path.exists() {
         let bak = spec.config_path.with_extension("json.memorylink.bak");
         let _ = std::fs::copy(&spec.config_path, &bak);
@@ -188,9 +316,6 @@ pub fn install_harness(
         root = json!({});
     }
 
-    let mcp_bin = resolve_mcp_binary(base_dir);
-    let vault_str = vault_path.to_string_lossy().to_string();
-
     let servers = root
         .as_object_mut()
         .unwrap()
@@ -209,7 +334,6 @@ pub fn install_harness(
 
     std::fs::write(&spec.config_path, serde_json::to_string_pretty(&root)?)?;
 
-    // For Antigravity, also install the memorylink-autopilot Skill so "close loop" works natively!
     if spec.id == "antigravity" {
         let skill_dir = user_home()
             .join(".gemini")

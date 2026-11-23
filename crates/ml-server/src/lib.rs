@@ -6,6 +6,7 @@ use ml_core::{
 };
 use ml_graph::{BrainGardener, KnowledgeGraph};
 use ml_ingest::{ChatImporter, IngestRequest, SmartOrganizer, WikiRawWatcher};
+use ml_mcp::McpServer;
 use ml_search::SearchEngine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -256,6 +257,28 @@ impl StudioServer {
             Some((p, q)) => (p, q),
             None => (full_url.as_str(), ""),
         };
+
+        if path == "/mcp" && req.method() == &Method::Post {
+            let mut raw = String::new();
+            if req.as_reader().read_to_string(&mut raw).is_err() {
+                return json_response(400, &json!({ "error": "Invalid MCP request body" }));
+            }
+            let id = serde_json::from_str::<Value>(&raw)
+                .ok()
+                .and_then(|v| v.get("id").cloned())
+                .unwrap_or(Value::Null);
+            let mcp = McpServer::new(self.current_vault_path());
+            return match mcp.handle_json(&raw) {
+                Ok(result) => json_response(
+                    200,
+                    &json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                ),
+                Err(e) => json_response(
+                    200,
+                    &json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": e.to_string() } }),
+                ),
+            };
+        }
 
         if path.starts_with("/api/") {
             let method = req.method().clone();

@@ -695,6 +695,7 @@ dependencies = [
  "ml-core",
  "ml-graph",
  "ml-ingest",
+ "ml-mcp",
  "ml-search",
  "serde",
  "serde_json",

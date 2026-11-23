@@ -19,8 +19,8 @@ The user does **not** manually write notes. They live inside their AI harness an
    - Do **not** ask the user to approve 5 separate previews—MemoryLink's `Autopilot` + 1-click Undo handles safety automatically.
    - Reply with a concise 3-line receipt of what was saved and auto-linked (`[[wikilinks]]`).
 
-2. **Wake Up / Recall** — User says `"load brain"`, `"check memorylink"`, or asks about their own projects/preferences/SOPs:
-   - Call `context_packet` (and `list_handoffs` if resuming cross-AI work).
+2. **Wake Up / Recall** — User says `"load memorylink"`, `"wake memory"`, or `"check memorylink"`:
+   - Call `context_packet` (and `list_handoffs` if resuming cross-AI work). Do not confuse with BrainLink.
 
 3. **Instant Capture** — User says `"remember this..."` or `"save this..."`:
    - Call `remember_and_organize` so MemoryLink auto-classifies, deduplicates, and Obsidian-links it.

@@ -21,6 +21,7 @@ export interface HarnessStatus {
   installed: boolean;
   connected: boolean;
   config_path: string;
+  transport: string;
   note: string;
 }
 
