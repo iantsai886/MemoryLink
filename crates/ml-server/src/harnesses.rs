@@ -113,6 +113,14 @@ fn specs() -> Vec<HarnessSpec> {
             note: "Restart Antigravity or reload MCP servers after connecting.",
         },
         HarnessSpec {
+            id: "gemini",
+            name: "Google Gemini (CLI / Desktop)",
+            detect_dir: home.join(".gemini"),
+            config_path: home.join(".gemini").join("settings.json"),
+            transport: "stdio-json",
+            note: "Restart Gemini CLI / Desktop after connecting.",
+        },
+        HarnessSpec {
             id: "chatgpt-codex",
             name: "ChatGPT Codex CLI",
             detect_dir: home.join(".codex"),
@@ -334,7 +342,7 @@ pub fn install_harness(
 
     std::fs::write(&spec.config_path, serde_json::to_string_pretty(&root)?)?;
 
-    if spec.id == "antigravity" {
+    if spec.id == "antigravity" || spec.id == "gemini" {
         let skill_dir = user_home()
             .join(".gemini")
             .join("config")
