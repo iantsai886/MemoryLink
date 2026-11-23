@@ -1,0 +1,19 @@
+[package]
+name = "ml-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "memorylink"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+ml-core = { path = "../ml-core" }
+ml-graph = { path = "../ml-graph" }
+ml-ingest = { path = "../ml-ingest" }
+ml-mcp = { path = "../ml-mcp" }
+ml-search = { path = "../ml-search" }
+ml-server = { path = "../ml-server" }
+serde_json.workspace = true

@@ -1,0 +1,20 @@
+[workspace]
+
+[package]
+name = "memorylink-studio-desktop"
+version = "0.2.0"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+ml-core = { path = "../../../crates/ml-core" }
+ml-server = { path = "../../../crates/ml-server" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tauri = { version = "2", features = [] }
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]

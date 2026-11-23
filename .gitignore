@@ -1,0 +1,13 @@
+/target
+**/target/
+**/node_modules/
+apps/studio/dist/
+**/*.rs.bk
+.DS_Store
+Thumbs.db
+.memorylink/
+.memorylink-studio.json
+demo-vault/
+MySecondBrain/
+*.exe
+*.log

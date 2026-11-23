@@ -1,0 +1,633 @@
+pub mod harnesses;
+
+use ml_core::{
+    AiPermissionRule, AutonomyMode, HandoffMailbox, LlmConfig, MemoryType, ModuleDefinition,
+    SendHandoffRequest, Vault, VaultScope,
+};
+use ml_graph::{BrainGardener, KnowledgeGraph};
+use ml_ingest::{ChatImporter, IngestRequest, SmartOrganizer, WikiRawWatcher};
+use ml_search::SearchEngine;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+
+include!(concat!(env!("OUT_DIR"), "/embedded_ui.rs"));
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct VaultSummary {
+    name: String,
+    path: String,
+    scope: VaultScope,
+    active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct StudioRegistry {
+    active_vault: Option<String>,
+    known_vaults: Vec<String>,
+}
+
+pub struct StudioServer {
+    pub active_vault: Arc<Mutex<PathBuf>>,
+    pub base_dir: PathBuf,
+    pub static_dir: Option<PathBuf>,
+    pub port: u16,
+}
+
+#[derive(Deserialize)]
+struct CreateVaultBody {
+    name: String,
+    #[serde(default)]
+    scope: VaultScope,
+    #[serde(default)]
+    autonomy: AutonomyMode,
+    folder_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SwitchVaultBody {
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct InstallHarnessBody {
+    harness_id: String,
+}
+
+#[derive(Deserialize)]
+struct CreateNoteBody {
+    title: String,
+    body: String,
+    module: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default = "default_actor")]
+    actor: String,
+    #[serde(default = "default_true")]
+    confirm: bool,
+}
+
+#[derive(Deserialize)]
+struct UndoBody {
+    snapshot_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AddModuleBody {
+    id: String,
+    name: String,
+    folder: String,
+    description: String,
+    #[serde(default)]
+    keywords: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct UploadRawBody {
+    filename: String,
+    content: String,
+}
+
+#[derive(Deserialize)]
+struct UpdateSettingsBody {
+    autonomy: Option<AutonomyMode>,
+    auto_link: Option<bool>,
+    secret_guard: Option<bool>,
+    llm: Option<LlmConfig>,
+    ai_permissions: Option<Vec<AiPermissionRule>>,
+}
+
+#[derive(Deserialize)]
+struct ImportChatsBody {
+    raw_json: String,
+    #[serde(default = "default_max_import")]
+    max_conversations: usize,
+}
+
+fn default_max_import() -> usize {
+    50
+}
+
+fn default_actor() -> String {
+    "MemoryLink Studio".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl StudioServer {
+    pub fn new(vault_path: PathBuf, static_dir: Option<PathBuf>, port: u16) -> Self {
+        let base_dir = vault_path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let registry = Self::load_registry(&base_dir);
+        let initial = registry
+            .active_vault
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|p| p.join(".memorylink").join("config.toml").exists())
+            .unwrap_or(vault_path);
+
+        let srv = Self {
+            active_vault: Arc::new(Mutex::new(initial.clone())),
+            base_dir,
+            static_dir,
+            port,
+        };
+        srv.register_vault(&initial);
+        srv
+    }
+
+    fn registry_path(base_dir: &Path) -> PathBuf {
+        base_dir.join(".memorylink-studio.json")
+    }
+
+    fn load_registry(base_dir: &Path) -> StudioRegistry {
+        let path = Self::registry_path(base_dir);
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_registry(&self, reg: &StudioRegistry) {
+        if let Ok(text) = serde_json::to_string_pretty(reg) {
+            let _ = std::fs::write(Self::registry_path(&self.base_dir), text);
+        }
+    }
+
+    fn register_vault(&self, path: &Path) {
+        let canonical = path.to_string_lossy().to_string();
+        let mut reg = Self::load_registry(&self.base_dir);
+        if !reg.known_vaults.iter().any(|p| p.eq_ignore_ascii_case(&canonical)) {
+            reg.known_vaults.push(canonical.clone());
+        }
+        reg.active_vault = Some(canonical);
+        self.save_registry(&reg);
+    }
+
+    fn current_vault_path(&self) -> PathBuf {
+        self.active_vault.lock().unwrap().clone()
+    }
+
+    fn list_vaults(&self) -> Vec<VaultSummary> {
+        let active = self.current_vault_path();
+        let mut candidates: Vec<PathBuf> = Self::load_registry(&self.base_dir)
+            .known_vaults
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+
+        // Also auto-discover any MemoryLink vault folders inside base_dir
+        if let Ok(entries) = std::fs::read_dir(&self.base_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() && p.join(".memorylink").join("config.toml").exists() {
+                    if !candidates.iter().any(|c| c == &p) {
+                        candidates.push(p);
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        for p in candidates {
+            if let Ok(v) = Vault::open(&p) {
+                let is_active = p == active
+                    || p.to_string_lossy()
+                        .eq_ignore_ascii_case(&active.to_string_lossy());
+                out.push(VaultSummary {
+                    name: v.config.vault_name,
+                    path: p.to_string_lossy().to_string(),
+                    scope: v.config.scope,
+                    active: is_active,
+                });
+            }
+        }
+        out
+    }
+
+    pub fn run(&self) -> anyhow::Result<()> {
+        // Automatically watch 00_Wiki_Raw/ in the background so users never need a second command!
+        let watch_vault = self.current_vault_path();
+        std::thread::spawn(move || {
+            let _ = WikiRawWatcher::watch_blocking(
+                watch_vault,
+                "Auto-Watcher".to_string(),
+                true,
+                |event| {
+                    if let Ok(rep) = event {
+                        println!(
+                            "[Auto-Organized] {} -> {} (linked: {:?})",
+                            rep.title, rep.rel_path, rep.auto_linked_notes
+                        );
+                    }
+                },
+            );
+        });
+
+        let addr = format!("127.0.0.1:{}", self.port);
+        let server = Server::http(&addr)
+            .map_err(|e| anyhow::anyhow!("Failed to bind Studio server on {}: {}", addr, e))?;
+        println!(
+            "MemoryLink Studio is ready at http://{} (vault: {})",
+            addr,
+            self.current_vault_path().display()
+        );
+
+        for mut req in server.incoming_requests() {
+            if req.method() == &Method::Options {
+                let _ = req.respond(with_cors(Response::empty(StatusCode(204))));
+                continue;
+            }
+            let resp = self.route(&mut req);
+            let _ = req.respond(with_cors(resp));
+        }
+        Ok(())
+    }
+
+    fn route(&self, req: &mut Request) -> Response<std::io::Cursor<Vec<u8>>> {
+        let full_url = req.url().to_string();
+        let (path, query) = match full_url.split_once('?') {
+            Some((p, q)) => (p, q),
+            None => (full_url.as_str(), ""),
+        };
+
+        if path.starts_with("/api/") {
+            let method = req.method().clone();
+            match self.handle_api(&method, path, query, req) {
+                Ok(val) => json_response(200, &val),
+                Err(e) => json_response(400, &json!({ "error": e.to_string() })),
+            }
+        } else {
+            self.serve_static(path)
+        }
+    }
+
+    fn handle_api(
+        &self,
+        method: &Method,
+        path: &str,
+        query: &str,
+        req: &mut Request,
+    ) -> anyhow::Result<Value> {
+        // Multi-vault management endpoints
+        match (method, path) {
+            (&Method::Get, "/api/vaults") => {
+                return Ok(serde_json::to_value(self.list_vaults())?);
+            }
+            (&Method::Post, "/api/vaults/create") => {
+                let payload: CreateVaultBody = read_json(req)?;
+                let trimmed = payload.name.trim();
+                if trimmed.is_empty() {
+                    anyhow::bail!("Please enter a vault name.");
+                }
+                let folder_name = ml_core::sanitize_filename(trimmed);
+                let target_path = match payload.folder_path {
+                    Some(p) if !p.trim().is_empty() => PathBuf::from(p.trim()),
+                    _ => self.base_dir.join(&folder_name),
+                };
+                Vault::init(&target_path, trimmed, payload.scope, payload.autonomy)?;
+                *self.active_vault.lock().unwrap() = target_path.clone();
+                self.register_vault(&target_path);
+                return Ok(json!({
+                    "created": true,
+                    "name": trimmed,
+                    "path": target_path.to_string_lossy()
+                }));
+            }
+            (&Method::Post, "/api/vaults/switch") => {
+                let payload: SwitchVaultBody = read_json(req)?;
+                let target = PathBuf::from(payload.path.trim());
+                if !target.join(".memorylink").join("config.toml").exists() {
+                    let name = target
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("My Second Brain");
+                    Vault::init(&target, name, VaultScope::Personal, AutonomyMode::Autopilot)?;
+                }
+                *self.active_vault.lock().unwrap() = target.clone();
+                self.register_vault(&target);
+                return Ok(json!({ "switched": true, "path": target.to_string_lossy() }));
+            }
+            (&Method::Get, "/api/harnesses/scan") => {
+                return Ok(serde_json::to_value(harnesses::scan_harnesses())?);
+            }
+            (&Method::Post, "/api/harnesses/install") => {
+                let payload: InstallHarnessBody = read_json(req)?;
+                let active_path = self.current_vault_path();
+                let res = harnesses::install_harness(
+                    &payload.harness_id,
+                    &self.base_dir,
+                    &active_path,
+                )?;
+                return Ok(serde_json::to_value(res)?);
+            }
+            _ => {}
+        }
+
+        let active_path = self.current_vault_path();
+        let mut vault = Vault::open(&active_path)?;
+        match (method, path) {
+            (&Method::Get, "/api/guide") => {
+                let notes = vault.list_notes()?;
+                let handoffs = HandoffMailbox::list(&vault, None)?;
+                Ok(json!({
+                    "vault_name": vault.config.vault_name,
+                    "vault_path": active_path.to_string_lossy(),
+                    "scope": vault.config.scope,
+                    "autonomy": vault.config.autonomy,
+                    "auto_link": vault.config.auto_link,
+                    "secret_guard": vault.config.secret_guard,
+                    "llm": vault.config.llm,
+                    "ai_permissions": if vault.config.ai_permissions.is_empty() {
+                        ml_core::VaultConfig::default_ai_permissions()
+                    } else {
+                        vault.config.ai_permissions.clone()
+                    },
+                    "modules": vault.config.modules,
+                    "total_notes": notes.len(),
+                    "total_handoffs": handoffs.len(),
+                }))
+            }
+            (&Method::Get, "/api/notes") => {
+                let notes = vault.list_notes()?;
+                Ok(serde_json::to_value(notes)?)
+            }
+            (&Method::Get, "/api/note") => {
+                let rel_path = query_param(query, "path")
+                    .ok_or_else(|| anyhow::anyhow!("Missing ?path=..."))?;
+                let note = vault.read_note(&rel_path)?;
+                Ok(serde_json::to_value(note)?)
+            }
+            (&Method::Post, "/api/note") => {
+                let body: CreateNoteBody = read_json(req)?;
+                let report = SmartOrganizer::organize(
+                    &vault,
+                    IngestRequest {
+                        title: body.title,
+                        body: body.body,
+                        module_hint: body.module,
+                        tags: body.tags,
+                        source: None,
+                        actor: body.actor,
+                        confirm: body.confirm,
+                    },
+                )?;
+                Ok(serde_json::to_value(report)?)
+            }
+            (&Method::Get, "/api/search") => {
+                let q = query_param(query, "q").unwrap_or_default();
+                let module = query_param(query, "module");
+                let notes = vault.list_notes()?;
+                let hits = SearchEngine::search(&notes, &q, module.as_deref(), 20, 220);
+                Ok(json!({ "query": q, "hits": hits }))
+            }
+            (&Method::Get, "/api/graph") => {
+                let notes = vault.list_notes()?;
+                let graph = KnowledgeGraph::build(&notes);
+                let health = graph.health();
+                Ok(json!({
+                    "graph": graph,
+                    "health": health,
+                    "mermaid": graph.to_mermaid()
+                }))
+            }
+            (&Method::Get, "/api/snapshots") => {
+                let snaps = vault.snapshots().list(30)?;
+                Ok(serde_json::to_value(snaps)?)
+            }
+            (&Method::Post, "/api/undo") => {
+                let body: UndoBody = read_json(req).unwrap_or(UndoBody { snapshot_id: None });
+                let undone = vault.undo(body.snapshot_id.as_deref())?;
+                Ok(json!({ "undone": undone }))
+            }
+            (&Method::Post, "/api/ingest-raw") => {
+                let reports = SmartOrganizer::process_wiki_raw(&vault, "Studio Raw Processor", true)?;
+                Ok(json!({ "processed": reports.len(), "reports": reports }))
+            }
+            (&Method::Get, "/api/handoffs") => {
+                let to = query_param(query, "to");
+                let list = HandoffMailbox::list(&vault, to.as_deref())?;
+                Ok(serde_json::to_value(list)?)
+            }
+            (&Method::Post, "/api/handoffs") => {
+                let payload: SendHandoffRequest = read_json(req)?;
+                let msg = HandoffMailbox::send(&vault, payload)?;
+                Ok(serde_json::to_value(msg)?)
+            }
+            (&Method::Post, "/api/modules") => {
+                let payload: AddModuleBody = read_json(req)?;
+                let module = ModuleDefinition {
+                    id: payload.id,
+                    name: payload.name,
+                    folder: payload.folder,
+                    description: payload.description,
+                    default_memory_type: MemoryType::Semantic,
+                    enabled: true,
+                    keywords: payload.keywords,
+                };
+                vault.add_module(module.clone())?;
+                Ok(serde_json::to_value(module)?)
+            }
+            (&Method::Post, "/api/upload-raw") => {
+                let payload: UploadRawBody = read_json(req)?;
+                let safe_name = ml_core::sanitize_filename(&payload.filename);
+                let safe_name = if safe_name.ends_with(".md") || safe_name.ends_with(".txt") {
+                    safe_name
+                } else {
+                    format!("{}.md", safe_name)
+                };
+                let raw_path = vault.root.join(&vault.config.raw_folder).join(&safe_name);
+                if let Some(parent) = raw_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&raw_path, &payload.content)?;
+                let title = Path::new(&safe_name)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Untitled")
+                    .to_string();
+                let report = SmartOrganizer::organize(
+                    &vault,
+                    IngestRequest {
+                        title,
+                        body: payload.content,
+                        module_hint: None,
+                        tags: vec!["uploaded".into()],
+                        source: Some(format!("[[{}/{}]]", vault.config.raw_folder, safe_name)),
+                        actor: "Drag & Drop".to_string(),
+                        confirm: true,
+                    },
+                )?;
+                Ok(serde_json::to_value(report)?)
+            }
+            (&Method::Post, "/api/settings") => {
+                let payload: UpdateSettingsBody = read_json(req)?;
+                if let Some(a) = payload.autonomy {
+                    vault.config.autonomy = a;
+                }
+                if let Some(al) = payload.auto_link {
+                    vault.config.auto_link = al;
+                }
+                if let Some(sg) = payload.secret_guard {
+                    vault.config.secret_guard = sg;
+                }
+                if let Some(llm) = payload.llm {
+                    vault.config.llm = llm;
+                }
+                if let Some(perms) = payload.ai_permissions {
+                    vault.config.ai_permissions = perms;
+                }
+                vault
+                    .config
+                    .save(&vault.root.join(".memorylink").join("config.toml"))?;
+                Ok(serde_json::to_value(&vault.config)?)
+            }
+            (&Method::Get, "/api/gardener/scan") => {
+                let report = BrainGardener::scan(&vault)?;
+                Ok(serde_json::to_value(report)?)
+            }
+            (&Method::Post, "/api/gardener/heal") => {
+                let report = BrainGardener::heal(&vault)?;
+                Ok(serde_json::to_value(report)?)
+            }
+            (&Method::Post, "/api/import-chats") => {
+                let payload: ImportChatsBody = read_json(req)?;
+                let summary =
+                    ChatImporter::import_json(&vault, &payload.raw_json, payload.max_conversations)?;
+                Ok(serde_json::to_value(summary)?)
+            }
+            _ => anyhow::bail!("Not found: {} {}", method, path),
+        }
+    }
+
+    fn serve_static(&self, req_path: &str) -> Response<std::io::Cursor<Vec<u8>>> {
+        let clean = req_path.trim_start_matches('/');
+        let target_key = if clean.is_empty() { "index.html" } else { clean };
+
+        // 1. Prefer external static_dir if explicitly provided
+        if let Some(ref root) = self.static_dir {
+            let candidate = root.join(target_key);
+            let file_path = if candidate.is_file() {
+                candidate
+            } else {
+                root.join("index.html")
+            };
+            if let Ok(bytes) = std::fs::read(&file_path) {
+                let content_type = mime_for(&file_path);
+                let mut resp = Response::from_data(bytes);
+                if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], content_type.as_bytes()) {
+                    resp.add_header(h);
+                }
+                return resp;
+            }
+        }
+
+        // 2. Fall back to the UI embedded directly inside MemoryLink.exe!
+        let embedded = EMBEDDED_UI
+            .iter()
+            .find(|(k, _)| *k == target_key)
+            .or_else(|| EMBEDDED_UI.iter().find(|(k, _)| *k == "index.html"));
+
+        if let Some((path_key, bytes)) = embedded {
+            let content_type = mime_for(Path::new(path_key));
+            let mut resp = Response::from_data(bytes.to_vec());
+            if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], content_type.as_bytes()) {
+                resp.add_header(h);
+            }
+            return resp;
+        }
+
+        json_response(
+            200,
+            &json!({
+                "service": "MemoryLink Studio",
+                "hint": "UI assets not embedded yet. Build apps/studio first."
+            }),
+        )
+    }
+}
+
+fn read_json<T: for<'de> Deserialize<'de>>(req: &mut Request) -> anyhow::Result<T> {
+    let mut buf = String::new();
+    req.as_reader().read_to_string(&mut buf)?;
+    Ok(serde_json::from_str(&buf)?)
+}
+
+fn json_response(code: u16, val: &Value) -> Response<std::io::Cursor<Vec<u8>>> {
+    let bytes = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
+    let mut resp = Response::from_data(bytes).with_status_code(StatusCode(code));
+    if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], &b"application/json; charset=utf-8"[..])
+    {
+        resp.add_header(h);
+    }
+    resp
+}
+
+fn with_cors<R: std::io::Read>(mut resp: Response<R>) -> Response<R> {
+    if let Ok(h) = Header::from_bytes(&b"Access-Control-Allow-Origin"[..], &b"*"[..]) {
+        resp.add_header(h);
+    }
+    if let Ok(h) = Header::from_bytes(
+        &b"Access-Control-Allow-Methods"[..],
+        &b"GET, POST, OPTIONS"[..],
+    ) {
+        resp.add_header(h);
+    }
+    if let Ok(h) = Header::from_bytes(&b"Access-Control-Allow-Headers"[..], &b"Content-Type"[..]) {
+        resp.add_header(h);
+    }
+    resp
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(url_decode(v));
+            }
+        }
+    }
+    None
+}
+
+fn url_decode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(b) = u8::from_str_radix(hex, 16) {
+                    out.push(b as char);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'+' {
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+fn mime_for(path: &Path) -> &'static str {
+    match path.extension().and_then(|s| s.to_str()).unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "json" => "application/json",
+        "png" => "image/png",
+        _ => "application/octet-stream",
+    }
+}

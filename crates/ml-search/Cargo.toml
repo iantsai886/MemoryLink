@@ -1,0 +1,11 @@
+[package]
+name = "ml-search"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ml-core = { path = "../ml-core" }
+ml-graph = { path = "../ml-graph" }
+serde.workspace = true
+serde_json.workspace = true
