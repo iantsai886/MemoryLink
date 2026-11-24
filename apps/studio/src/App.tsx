@@ -724,18 +724,24 @@ export default function App() {
                 ))}
               </div>
 
-              <h3>Voice / Chat Triggers Inside Your AI</h3>
+              <h3>Simple Triggers Inside Any AI</h3>
               <div className="list" style={{ marginBottom: 14 }}>
                 <div className="list-row">
                   <div>
-                    <strong>Say: "memorylink close loop" (or "close loop")</strong>
-                    <div className="muted">Saves session + extracts skills/knowledge + auto-links in 1 shot.</div>
+                    <strong>Say: "Link In"</strong>
+                    <div className="muted">Loads your Second Brain context & pending AI handoffs.</div>
                   </div>
                 </div>
                 <div className="list-row">
                   <div>
-                    <strong>Say: "load memorylink" / "memorylink remember" / "undo memorylink"</strong>
-                    <div className="muted">Distinct from BrainLink — recalls context, saves learnings, or reverts in 1 click.</div>
+                    <strong>Say: "Link Out"</strong>
+                    <div className="muted">Saves session + extracts skills/knowledge + Obsidian [[links]] in 1 shot.</div>
+                  </div>
+                </div>
+                <div className="list-row">
+                  <div>
+                    <strong>Say: "Link This" · "Link to Claude" · "Unlink Last"</strong>
+                    <div className="muted">Quick save, pass task to another AI, or 1-click undo.</div>
                   </div>
                 </div>
               </div>
@@ -970,11 +976,12 @@ export default function App() {
                   </p>
                 </div>
                 <div className="list-row" style={{ flexDirection: "column", alignItems: "flex-start" }}>
-                  <strong>Step 2 — Just Say "close loop" When You Finish Chatting</strong>
+                  <strong>Step 2 — Say "Link In" to Start & "Link Out" When Done</strong>
                   <p className="muted" style={{ margin: "4px 0 0" }}>
-                    You never need to type notes manually! When you finish a session in any AI, just say{" "}
-                    <strong>"close loop"</strong> (or type <code>/close-loop</code>). MemoryLink automatically
-                    saves the session, extracts reusable skills & knowledge, and links them with Obsidian{" "}
+                    You never need to type notes manually! Say <strong>"Link In"</strong> (or{" "}
+                    <code>/link-in</code>) to load your context, and <strong>"Link Out"</strong> (or{" "}
+                    <code>/link-out</code>) when you finish—MemoryLink automatically saves the session,
+                    extracts reusable skills & knowledge, and links them with Obsidian{" "}
                     <code>[[wikilinks]]</code>.
                   </p>
                 </div>
@@ -984,6 +991,30 @@ export default function App() {
                     Open <strong>🧠 My Brain</strong> here (or open your vault folder in <strong>Obsidian</strong>)
                     to explore your connected notes—or drop raw files into <code>00_Wiki_Raw/</code>.
                   </p>
+                </div>
+              </div>
+
+              <h2 style={{ marginTop: 20 }}>⚡ Trigger Cheat Sheet (Say Inside Any AI)</h2>
+              <div className="list">
+                <div className="list-row">
+                  <strong>"Link In"</strong>
+                  <span className="muted">Load context & pending handoffs</span>
+                </div>
+                <div className="list-row">
+                  <strong>"Link Out"</strong>
+                  <span className="muted">Save session + learnings + Obsidian [[links]]</span>
+                </div>
+                <div className="list-row">
+                  <strong>"Link This"</strong>
+                  <span className="muted">Quickly save & auto-link one fact or idea</span>
+                </div>
+                <div className="list-row">
+                  <strong>"Link to Claude / Gemini / Codex"</strong>
+                  <span className="muted">Hand off your current task to another AI</span>
+                </div>
+                <div className="list-row">
+                  <strong>"Unlink Last"</strong>
+                  <span className="muted">1-click undo of the last MemoryLink save</span>
                 </div>
               </div>
             </section>

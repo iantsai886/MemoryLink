@@ -18,7 +18,7 @@ fn full_memorylink_e2e_workflow() -> anyhow::Result<()> {
     // 1. MCP initialize (with Autopilot trigger instructions), prompts/list, & tools/list
     let init = server.handle_json(&json!({"jsonrpc":"2.0","id":1,"method":"initialize"}).to_string())?;
     assert_eq!(init["serverInfo"]["name"], "memorylink");
-    assert!(init["instructions"].as_str().unwrap().contains("close loop"));
+    assert!(init["instructions"].as_str().unwrap().contains("Link Out"));
 
     let prompts = server.handle_json(&json!({"jsonrpc":"2.0","id":10,"method":"prompts/list"}).to_string())?;
     assert_eq!(prompts["prompts"].as_array().unwrap().len(), 2);

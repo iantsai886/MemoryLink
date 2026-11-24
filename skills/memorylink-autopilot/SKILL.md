@@ -1,34 +1,34 @@
 ---
 name: memorylink-autopilot
-description: Zero-friction Second Brain autopilot for Claude, ChatGPT, Gemini, Antigravity, Hermes, and Cursor. Activates automatically on natural phrases like "close loop", "remember this", "load brain", "handoff to ...", or "undo memorylink".
+description: Zero-friction Second Brain autopilot for Claude, ChatGPT, Codex, Gemini, Antigravity, Hermes, and Cursor. Activates on short, natural triggers: "Link In", "Link Out", "Link This", "Link to <AI>", and "Unlink Last".
 compatibility: Requires MemoryLink MCP server (`MemoryLink.exe mcp --vault <path>`).
 ---
 
 # MemoryLink Autopilot Skill
 
-The user does **not** manually write notes. They live inside their AI harness and talk naturally.
+The user does **not** manually write notes. They live inside their AI harness and use short, natural **Link** triggers:
 
-## Natural Trigger Phrases
+## Trigger Phrases
 
-1. **Close Loop** — User says `"close loop"`, `"close the loop"`, `"wrap up"`, `"save to brain"`, or `"sync memory"`:
+1. **Link In** — User says `"Link In"` (or `/link-in`):
+   - Call `context_packet` and `list_handoffs` to load relevant Second Brain context and any pending cross-AI tasks.
+
+2. **Link Out** — User says `"Link Out"` (or `/link-out`):
    - Immediately call `close_loop` in **one single tool call** with:
      - `title`: concise topic title
-     - `ai_platform`: your platform name (e.g., `Claude`, `Gemini`, `ChatGPT`, `Antigravity`, `Hermes`, `Cursor`)
+     - `ai_platform`: your platform name (`Claude`, `Gemini`, `ChatGPT`, `Codex`, `Antigravity`, `Hermes`, `Cursor`)
      - `goal`, `outcome`, `decisions`, `next_steps` (only what actually happened)
      - `learnings`: 0–5 durable, reusable items (`agents`, `skills`, `knowledges`, `memories`)
    - Do **not** ask the user to approve 5 separate previews—MemoryLink's `Autopilot` + 1-click Undo handles safety automatically.
    - Reply with a concise 3-line receipt of what was saved and auto-linked (`[[wikilinks]]`).
 
-2. **Wake Up / Recall** — User says `"load memorylink"`, `"wake memory"`, or `"check memorylink"`:
-   - Call `context_packet` (and `list_handoffs` if resuming cross-AI work). Do not confuse with BrainLink.
-
-3. **Instant Capture** — User says `"remember this..."` or `"save this..."`:
+3. **Link This** — User says `"Link This..."`:
    - Call `remember_and_organize` so MemoryLink auto-classifies, deduplicates, and Obsidian-links it.
 
-4. **Cross-AI Handoff** — User says `"handoff to Claude/Gemini/ChatGPT/Antigravity..."`:
+4. **Link to `<AI>`** — User says `"Link to Claude"` / `"Link to Gemini"` / `"Link to Codex"`:
    - Call `send_handoff` with goal, current state, and next steps.
 
-5. **1-Click Undo** — User says `"undo memorylink"`:
+5. **Unlink Last** — User says `"Unlink Last"`:
    - Call `undo_last`.
 
 ## Guardrails
