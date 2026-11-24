@@ -223,14 +223,27 @@ fn resolve_mcp_binary(base_dir: &Path) -> String {
     #[cfg(not(target_os = "windows"))]
     let names = ["memorylink", "MemoryLink"];
 
-    for name in names {
-        let candidate = base_dir.join(name);
-        if candidate.exists() {
-            return candidate.to_string_lossy().to_string();
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            search_dirs.push(dir.to_path_buf());
         }
-        let fallback = base_dir.join("target").join("release").join(name);
-        if fallback.exists() {
-            return fallback.to_string_lossy().to_string();
+    }
+    search_dirs.push(base_dir.to_path_buf());
+    if let Ok(cwd) = std::env::current_dir() {
+        search_dirs.push(cwd);
+    }
+
+    for dir in search_dirs {
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.exists() {
+                return candidate.to_string_lossy().to_string();
+            }
+            let fallback = dir.join("target").join("release").join(name);
+            if fallback.exists() {
+                return fallback.to_string_lossy().to_string();
+            }
         }
     }
     names[0].to_string()

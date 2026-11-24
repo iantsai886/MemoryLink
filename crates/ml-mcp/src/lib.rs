@@ -299,7 +299,35 @@ SAFETY: Never store API keys, passwords, or tokens (SecretGuard blocks them). Tr
                 let items = HandoffMailbox::list(&vault, to)?;
                 Ok(json!({ "count": items.len(), "handoffs": items }))
             }
-            "close_loop" => {
+            "link_in" => {
+                let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                let notes = vault.list_notes()?;
+                let handoffs = HandoffMailbox::list(&vault, None)?;
+                let graph = KnowledgeGraph::build(&notes);
+                let mut top_hubs = graph.nodes.clone();
+                top_hubs.sort_by(|a, b| {
+                    b.hub_score
+                        .partial_cmp(&a.hub_score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                top_hubs.truncate(6);
+                let context = if !query.trim().is_empty() {
+                    Some(SearchEngine::context_packet(&notes, query, None, 5, 1600))
+                } else {
+                    None
+                };
+                Ok(json!({
+                    "status": "linked_in",
+                    "vault_name": vault.config.vault_name,
+                    "scope": vault.config.scope,
+                    "autonomy": vault.config.autonomy,
+                    "total_notes": notes.len(),
+                    "pending_handoffs": handoffs,
+                    "top_hub_notes": top_hubs,
+                    "context": context
+                }))
+            }
+            "link_out" | "close_loop" => {
                 let req: CloseLoopRequest = serde_json::from_value(args)?;
                 let report = CloseLoopEngine::execute(&vault, req)?;
                 Ok(serde_json::to_value(report)?)
@@ -327,6 +355,46 @@ SAFETY: Never store API keys, passwords, or tokens (SecretGuard blocks them). Tr
 
     fn tool_definitions() -> Value {
         json!([
+            {
+                "name": "link_in",
+                "description": "TRIGGER: Call IMMEDIATELY when the user says 'link in' or 'Link In'. Loads MemoryLink Second Brain summary, top PageRank hub notes, pending cross-AI handoffs, and optional topic context.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Optional topic or question to focus context retrieval" }
+                    }
+                }
+            },
+            {
+                "name": "link_out",
+                "description": "TRIGGER: Call IMMEDIATELY when the user says 'link out' or 'Link Out'. One-shot save: saves the session summary in 04_Memories/Sessions/, extracts reusable learnings into Agents/Skills/Knowledges/Memories, injects Obsidian [[wikilinks]], runs SecretGuard, and creates 1-click Undo snapshots.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string", "description": "Short topic title for this session" },
+                        "ai_platform": { "type": "string", "description": "Your AI harness name (Claude, ChatGPT, Codex, Gemini, Antigravity, Hermes, Cursor)" },
+                        "goal": { "type": "string", "description": "What the user wanted to achieve" },
+                        "outcome": { "type": "string", "description": "What was actually accomplished" },
+                        "decisions": { "type": "array", "items": { "type": "string" } },
+                        "next_steps": { "type": "array", "items": { "type": "string" } },
+                        "learnings": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "title": { "type": "string" },
+                                    "body": { "type": "string" },
+                                    "module": { "type": "string" },
+                                    "tags": { "type": "array", "items": { "type": "string" } }
+                                },
+                                "required": ["title", "body"]
+                            }
+                        },
+                        "confirm": { "type": "boolean", "default": true }
+                    },
+                    "required": ["title", "ai_platform", "goal", "outcome"]
+                }
+            },
             {
                 "name": "memorylink_guide",
                 "description": "Call first. Returns vault config, autonomy mode, active modules (Agents, Skills, Knowledges, Memories, custom), and note count.",

@@ -24,7 +24,7 @@ fn full_memorylink_e2e_workflow() -> anyhow::Result<()> {
     assert_eq!(prompts["prompts"].as_array().unwrap().len(), 2);
 
     let tools = server.handle_json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}).to_string())?;
-    assert_eq!(tools["tools"].as_array().unwrap().len(), 14);
+    assert_eq!(tools["tools"].as_array().unwrap().len(), 16);
 
     // 2. Create a Knowledge note via MCP
     let create_req = json!({
