@@ -566,7 +566,7 @@ export default function App() {
                 <div className="kpi-card">
                   <span className="eyebrow">CONNECTED AIS</span>
                   <strong>{connectedAiCount}</strong>
-                  <span className="kpi-sub">Say "Link In" / "Link Out"</span>
+                  <span className="kpi-sub">Say "MemoryLink In / Out"</span>
                 </div>
               </div>
 
@@ -1055,23 +1055,23 @@ export default function App() {
                 <h2>Trigger Cheat Sheet (Say Inside Any AI)</h2>
                 <div className="list">
                   <div className="list-row">
-                    <strong>"Link In"</strong>
-                    <span className="muted">Load context & pending handoffs</span>
+                    <strong>"MemoryLink In"</strong>
+                    <span className="muted">Load context, top hubs & pending handoffs</span>
                   </div>
                   <div className="list-row">
-                    <strong>"Link Out"</strong>
+                    <strong>"MemoryLink Out"</strong>
                     <span className="muted">Save session + learnings + Obsidian [[links]]</span>
                   </div>
                   <div className="list-row">
-                    <strong>"Link This"</strong>
+                    <strong>"MemoryLink Save"</strong>
                     <span className="muted">Quickly save & auto-link one fact or idea</span>
                   </div>
                   <div className="list-row">
-                    <strong>"Link to Claude / Gemini / Codex"</strong>
+                    <strong>"MemoryLink Handoff to Claude / Gemini / Codex"</strong>
                     <span className="muted">Hand off your current task to another AI</span>
                   </div>
                   <div className="list-row">
-                    <strong>"Unlink Last"</strong>
+                    <strong>"MemoryLink Undo"</strong>
                     <span className="muted">1-click undo of the last MemoryLink save</span>
                   </div>
                 </div>
