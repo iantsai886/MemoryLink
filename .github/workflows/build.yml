@@ -1,0 +1,111 @@
+name: Build MemoryLink (macOS, Linux, Windows)
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            name: macos-arm64
+          - os: ubuntu-22.04
+            name: linux-x64
+          - os: windows-latest
+            name: windows-x64
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux Tauri dependencies
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev pkg-config
+
+      - name: Build MemoryLink Studio Frontend
+        working-directory: apps/studio
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build MemoryLink MCP Binary
+        run: cargo build --release -p ml-cli
+
+      - name: Build MemoryLink Studio Desktop App
+        working-directory: apps/studio/src-tauri
+        run: cargo build --release
+
+      - name: Package macOS App Bundle
+        if: matrix.os == 'macos-latest'
+        run: |
+          mkdir -p dist-pkg/"MemoryLink Studio.app/Contents/MacOS"
+          mkdir -p dist-pkg/"MemoryLink Studio.app/Contents/Resources"
+          cp apps/studio/src-tauri/target/release/memorylink-studio-desktop dist-pkg/"MemoryLink Studio.app/Contents/MacOS/MemoryLink Studio"
+          cp target/release/memorylink dist-pkg/"MemoryLink Studio.app/Contents/MacOS/memorylink"
+          cp target/release/memorylink dist-pkg/memorylink
+          cp -r skills dist-pkg/skills
+          cat <<'EOF' > dist-pkg/"MemoryLink Studio.app/Contents/Info.plist"
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>MemoryLink Studio</string>
+            <key>CFBundleDisplayName</key><string>MemoryLink Studio</string>
+            <key>CFBundleIdentifier</key><string>ai.memorylink.studio</string>
+            <key>CFBundleVersion</key><string>0.2.0</string>
+            <key>CFBundleShortVersionString</key><string>0.2.0</string>
+            <key>CFBundleExecutable</key><string>MemoryLink Studio</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>LSMinimumSystemVersion</key><string>12.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+          chmod +x dist-pkg/"MemoryLink Studio.app/Contents/MacOS/MemoryLink Studio" dist-pkg/"MemoryLink Studio.app/Contents/MacOS/memorylink" dist-pkg/memorylink
+          cd dist-pkg && zip -r ../MemoryLink-macOS-arm64.zip .
+
+      - name: Package Linux Bundle
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          mkdir -p dist-pkg
+          cp apps/studio/src-tauri/target/release/memorylink-studio-desktop dist-pkg/memorylink-studio
+          cp target/release/memorylink dist-pkg/memorylink
+          cp -r skills dist-pkg/skills
+          chmod +x dist-pkg/memorylink-studio dist-pkg/memorylink
+          tar -czf MemoryLink-Linux-x64.tar.gz -C dist-pkg .
+
+      - name: Package Windows Bundle
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-pkg | Out-Null
+          Copy-Item "apps\studio\src-tauri\target\release\memorylink-studio-desktop.exe" "dist-pkg\MemoryLink Studio.exe"
+          Copy-Item "target\release\memorylink.exe" "dist-pkg\MemoryLink.exe"
+          Copy-Item -Recurse "skills" "dist-pkg\skills"
+          Compress-Archive -Path "dist-pkg\*" -DestinationPath "MemoryLink-Windows-x64.zip" -Force
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MemoryLink-${{ matrix.name }}
+          path: |
+            MemoryLink-macOS-arm64.zip
+            MemoryLink-Linux-x64.tar.gz
+            MemoryLink-Windows-x64.zip
+          if-no-files-found: error
