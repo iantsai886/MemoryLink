@@ -10,7 +10,10 @@ ml-core = { path = "../ml-core" }
 ml-graph = { path = "../ml-graph" }
 ml-search = { path = "../ml-search" }
 notify.workspace = true
+pdf-extract.workspace = true
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 ureq.workspace = true
 walkdir.workspace = true
+zip.workspace = true

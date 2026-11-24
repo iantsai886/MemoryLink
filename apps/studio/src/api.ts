@@ -172,11 +172,16 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  uploadRaw: (filename: string, content: string) =>
+  uploadRaw: (filename: string, content: string, base64_content?: string) =>
     request<{ rel_path: string; chosen_module: string; auto_linked_notes: string[] }>("/api/upload-raw", {
       method: "POST",
-      body: JSON.stringify({ filename, content }),
+      body: JSON.stringify({ filename, content, base64_content }),
     }),
+  clipUrl: (url: string) =>
+    request<{ title: string; rel_path: string; chosen_module: string; auto_linked_notes: string[] }>(
+      "/api/clip-url",
+      { method: "POST", body: JSON.stringify({ url }) }
+    ),
   ingestRaw: () => request<{ processed: number }>("/api/ingest-raw", { method: "POST", body: "{}" }),
   snapshots: () => request<SnapshotRecord[]>("/api/snapshots"),
   undo: (snapshot_id?: string) =>

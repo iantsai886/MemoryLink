@@ -349,6 +349,28 @@ SAFETY: Never store API keys, passwords, or tokens (SecretGuard blocks them). Tr
                 let res = AiRulesExporter::export(&vault, format)?;
                 Ok(serde_json::to_value(res)?)
             }
+            "clip_url" => {
+                let url = req_str(&args, "url")?;
+                let actor = args
+                    .get("actor")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("AI Clipper")
+                    .to_string();
+                let (title, body) = ml_ingest::fetch_url_to_markdown(url)?;
+                let report = SmartOrganizer::organize(
+                    &vault,
+                    IngestRequest {
+                        title,
+                        body,
+                        module_hint: None,
+                        tags: vec!["web-clip".into()],
+                        source: Some(url.to_string()),
+                        actor,
+                        confirm: true,
+                    },
+                )?;
+                Ok(serde_json::to_value(report)?)
+            }
             unknown => anyhow::bail!("Unknown tool: {}", unknown),
         }
     }
@@ -574,6 +596,18 @@ SAFETY: Never store API keys, passwords, or tokens (SecretGuard blocks them). Tr
                     "properties": {
                         "format": { "type": "string", "enum": ["claude", "cursor", "gemini", "agents"], "default": "claude" }
                     }
+                }
+            },
+            {
+                "name": "clip_url",
+                "description": "Fetch a web article URL, extract clean Markdown, auto-classify into the right module, and Obsidian [[wikilink]] it into MemoryLink.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string" },
+                        "actor": { "type": "string" }
+                    },
+                    "required": ["url"]
                 }
             }
         ])

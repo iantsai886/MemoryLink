@@ -64,6 +64,7 @@ export default function App() {
   const [body, setBody] = useState("");
   const [moduleHint, setModuleHint] = useState("");
   const [tags, setTags] = useState("");
+  const [clipUrlInput, setClipUrlInput] = useState("");
 
   // Handoff form
   const [hFrom, setHFrom] = useState("Gemini");
@@ -251,13 +252,45 @@ export default function App() {
   const handleFiles = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
     let count = 0;
-    for (const file of Array.from(files)) {
-      const text = await file.text();
-      await api.uploadRaw(file.name, text);
-      count++;
+    try {
+      for (const file of Array.from(files)) {
+        const ext = file.name.split(".").pop()?.toLowerCase() || "";
+        const isBinary = ["pdf", "docx", "pptx", "xlsx"].includes(ext);
+        if (isBinary) {
+          const b64 = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => {
+              const res = String(reader.result || "");
+              resolve(res.includes(",") ? res.split(",")[1] : res);
+            };
+            reader.onerror = () => reject(new Error("Failed to read file"));
+            reader.readAsDataURL(file);
+          });
+          await api.uploadRaw(file.name, "", b64);
+        } else {
+          const text = await file.text();
+          await api.uploadRaw(file.name, text);
+        }
+        count++;
+      }
+      notify(`Extracted, organized & linked ${count} file(s)!`);
+      await refreshAll();
+    } catch (err) {
+      notify(`Upload failed: ${(err as Error).message}`);
     }
-    notify(`Auto-organized & linked ${count} file(s)`);
-    await refreshAll();
+  };
+
+  const handleClipUrl = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!clipUrlInput.trim()) return;
+    try {
+      const res = await api.clipUrl(clipUrlInput.trim());
+      notify(`Clipped '${res.title}' -> ${res.chosen_module} (${res.auto_linked_notes.length} links)!`);
+      setClipUrlInput("");
+      await refreshAll();
+    } catch (err) {
+      notify(`Clip failed: ${(err as Error).message}`);
+    }
   };
 
   const handleImportChatFile = async (files: FileList | null) => {
@@ -845,7 +878,10 @@ export default function App() {
                 </section>
 
                 <section className="card">
-                  <h2>Drop Files into WIKI RAW</h2>
+                  <h2>Drop Any File into WIKI RAW</h2>
+                  <p className="muted">
+                    Supports <strong>PDF, Word (.docx), PowerPoint (.pptx), Excel (.xlsx), CSV, HTML, JSON, MD, TXT</strong>.
+                  </p>
                   <label
                     className={`dropzone ${dragActive ? "dropzone-active" : ""}`}
                     onDragOver={(e) => {
@@ -862,13 +898,30 @@ export default function App() {
                     <input
                       type="file"
                       multiple
-                      accept=".md,.txt"
+                      accept=".pdf,.docx,.pptx,.xlsx,.csv,.tsv,.html,.htm,.json,.md,.txt"
                       style={{ display: "none" }}
                       onChange={(e) => handleFiles(e.target.files)}
                     />
-                    <strong>Drop .md or .txt files here</strong>
-                    <span className="muted">Auto-classified & linked live</span>
+                    <strong>Drop PDF, Office, CSV, HTML, or MD files here</strong>
+                    <span className="muted">Pure-Rust local extraction · Auto-classified & linked live</span>
                   </label>
+                </section>
+
+                <section className="card">
+                  <h2>Web Article Clipper</h2>
+                  <p className="muted">Paste any URL to extract clean Markdown and Obsidian-link it into your brain:</p>
+                  <form onSubmit={handleClipUrl} className="row" style={{ gridTemplateColumns: "1fr auto" }}>
+                    <input
+                      required
+                      type="url"
+                      placeholder="https://example.com/article"
+                      value={clipUrlInput}
+                      onChange={(e) => setClipUrlInput(e.target.value)}
+                    />
+                    <button type="submit" className="btn-primary">
+                      Clip URL
+                    </button>
+                  </form>
                 </section>
               </div>
             </div>

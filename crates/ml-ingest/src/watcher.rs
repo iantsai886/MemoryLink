@@ -69,16 +69,7 @@ impl WikiRawWatcher {
 }
 
 fn is_supported_raw_file(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
-    matches!(
-        path.extension()
-            .and_then(|s| s.to_str())
-            .map(|s| s.to_lowercase())
-            .as_deref(),
-        Some("md") | Some("txt")
-    )
+    crate::extract::is_supported_file(path)
 }
 
 pub fn process_single_raw_file(
@@ -94,7 +85,7 @@ pub fn process_single_raw_file(
         .and_then(|s| s.to_str())
         .unwrap_or("Untitled")
         .to_string();
-    let body = std::fs::read_to_string(file_path)?;
+    let body = crate::extract::extract_file_to_markdown(file_path)?;
     let rel_source = file_path
         .strip_prefix(&raw_dir)
         .map(|p| {

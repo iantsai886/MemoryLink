@@ -90,7 +90,16 @@ struct AddModuleBody {
 #[derive(Deserialize)]
 struct UploadRawBody {
     filename: String,
+    #[serde(default)]
     content: String,
+    /// Optional base64-encoded binary payload (for .pdf, .docx, .pptx, .xlsx)
+    #[serde(default)]
+    base64_content: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ClipUrlBody {
+    url: String,
 }
 
 #[derive(Deserialize)]
@@ -462,16 +471,24 @@ impl StudioServer {
             (&Method::Post, "/api/upload-raw") => {
                 let payload: UploadRawBody = read_json(req)?;
                 let safe_name = ml_core::sanitize_filename(&payload.filename);
-                let safe_name = if safe_name.ends_with(".md") || safe_name.ends_with(".txt") {
-                    safe_name
+                let ext = Path::new(&safe_name)
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("md")
+                    .to_lowercase();
+                let raw_bytes = if let Some(b64) = payload.base64_content {
+                    decode_base64(&b64)?
                 } else {
-                    format!("{}.md", safe_name)
+                    payload.content.as_bytes().to_vec()
                 };
+
                 let raw_path = vault.root.join(&vault.config.raw_folder).join(&safe_name);
                 if let Some(parent) = raw_path.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                std::fs::write(&raw_path, &payload.content)?;
+                std::fs::write(&raw_path, &raw_bytes)?;
+
+                let extracted_md = ml_ingest::extract_bytes_to_markdown(&ext, &raw_bytes)?;
                 let title = Path::new(&safe_name)
                     .file_stem()
                     .and_then(|s| s.to_str())
@@ -481,11 +498,28 @@ impl StudioServer {
                     &vault,
                     IngestRequest {
                         title,
-                        body: payload.content,
+                        body: extracted_md,
                         module_hint: None,
-                        tags: vec!["uploaded".into()],
+                        tags: vec!["uploaded".into(), ext],
                         source: Some(format!("[[{}/{}]]", vault.config.raw_folder, safe_name)),
                         actor: "Drag & Drop".to_string(),
+                        confirm: true,
+                    },
+                )?;
+                Ok(serde_json::to_value(report)?)
+            }
+            (&Method::Post, "/api/clip-url") => {
+                let payload: ClipUrlBody = read_json(req)?;
+                let (title, body) = ml_ingest::fetch_url_to_markdown(&payload.url)?;
+                let report = SmartOrganizer::organize(
+                    &vault,
+                    IngestRequest {
+                        title,
+                        body,
+                        module_hint: None,
+                        tags: vec!["web-clip".into()],
+                        source: Some(payload.url),
+                        actor: "Web Clipper".to_string(),
                         confirm: true,
                     },
                 )?;
@@ -664,6 +698,36 @@ mod tests {
         let encoded = "04_Memories%2FIan%20Tsai%20%E2%80%94%20%E5%80%8B%E4%BA%BA.md";
         assert_eq!(url_decode(encoded), "04_Memories/Ian Tsai — 個人.md");
     }
+}
+
+fn decode_base64(input: &str) -> anyhow::Result<Vec<u8>> {
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
+    let mut val = 0u32;
+    let mut bits = 0i32;
+    for b in clean {
+        if b == b'=' {
+            break;
+        }
+        let d = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => anyhow::bail!("Invalid base64 character"),
+        };
+        val = (val << 6) | (d as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((val >> bits) & 0xff) as u8);
+        }
+    }
+    Ok(out)
 }
 
 fn mime_for(path: &Path) -> &'static str {

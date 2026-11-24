@@ -1,5 +1,6 @@
 pub mod close_loop;
 pub mod exporter;
+pub mod extract;
 pub mod importer;
 pub mod llm;
 pub mod watcher;
@@ -14,6 +15,10 @@ use walkdir::WalkDir;
 
 pub use close_loop::{CloseLoopEngine, CloseLoopReport, CloseLoopRequest, ExtractedLearning};
 pub use exporter::{AiRulesExporter, ExportRulesResult, SupersedeRequest, SupersedeResult};
+pub use extract::{
+    extract_bytes_to_markdown, extract_file_to_markdown, fetch_url_to_markdown,
+    is_supported_extension, is_supported_file, SUPPORTED_EXTENSIONS,
+};
 pub use importer::{ChatImporter, ImportSummary};
 pub use llm::LlmEnrichment;
 pub use watcher::{process_single_raw_file, WikiRawWatcher};
@@ -199,16 +204,7 @@ impl SmartOrganizer {
             .into_iter()
             .filter_map(|e| e.ok())
         {
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let ext = entry
-                .path()
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_lowercase();
-            if ext != "md" && ext != "txt" {
+            if !extract::is_supported_file(entry.path()) {
                 continue;
             }
             let title = entry
@@ -217,7 +213,7 @@ impl SmartOrganizer {
                 .and_then(|s| s.to_str())
                 .unwrap_or("Untitled")
                 .to_string();
-            let body = std::fs::read_to_string(entry.path())?;
+            let body = extract::extract_file_to_markdown(entry.path())?;
             let rel_source = Path::new(&vault.config.raw_folder)
                 .join(entry.path().strip_prefix(&raw_dir)?)
                 .to_string_lossy()
