@@ -119,9 +119,13 @@ impl SearchEngine {
             }
 
             if score > 0.0 {
-                // Small graph authority boost (well-linked hub notes rank slightly higher)
+                // Penalize superseded notes slightly so fresh decisions always rank above old ones!
+                if note.frontmatter.status.eq_ignore_ascii_case("superseded") {
+                    score *= 0.35;
+                }
+                // Graph authority boost (well-linked hub notes rank higher)
                 let backlinks = *backlink_counts.get(&note.frontmatter.id).unwrap_or(&0);
-                score += (backlinks as f64).ln_1p() * 0.25;
+                score += (backlinks as f64).ln_1p() * 0.3;
 
                 let excerpt = build_excerpt(&note.body, &q_tokens, excerpt_chars);
                 hits.push(SearchHit {

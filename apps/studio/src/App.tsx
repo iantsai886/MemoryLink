@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   AiPermissionRule,
   api,
@@ -12,17 +12,24 @@ import {
   VaultSummary,
 } from "./api";
 import { GraphCanvas, moduleColor } from "./GraphCanvas";
+import {
+  IconGraph,
+  IconHandoff,
+  IconHelp,
+  IconPlug,
+  IconSearch,
+  IconSettings,
+  IconShield,
+  IconSpark,
+  IconUndo,
+} from "./Icons";
 
-type Tab = "brain" | "add" | "connect" | "handoffs" | "undo" | "settings" | "help";
+type Tab = "brain" | "connect" | "add" | "handoffs" | "undo" | "settings" | "help";
 
 export default function App() {
   const [tab, setTab] = useState<Tab>("brain");
   const [vaults, setVaults] = useState<VaultSummary[]>([]);
   const [harnesses, setHarnesses] = useState<HarnessStatus[]>([]);
-  const [showNewVault, setShowNewVault] = useState(false);
-  const [newVaultName, setNewVaultName] = useState("");
-  const [newVaultScope, setNewVaultScope] = useState("personal");
-  const [newVaultFolder, setNewVaultFolder] = useState("");
   const [guide, setGuide] = useState<GuideData | null>(null);
   const [graphData, setGraphData] = useState<GraphResponse | null>(null);
   const [snapshots, setSnapshots] = useState<SnapshotRecord[]>([]);
@@ -30,13 +37,27 @@ export default function App() {
   const [selectedNode, setSelectedNode] = useState<GraphNode | null>(null);
   const [noteDetail, setNoteDetail] = useState<NoteDetail | null>(null);
   const [filterModule, setFilterModule] = useState<string | null>(null);
-  const [searchQuery, setSearchQuery] = useState("");
-  const [searchHits, setSearchHits] = useState<
-    Array<{ title: string; rel_path: string; module: string; score: number; excerpt: string }>
-  >([]);
   const [toast, setToast] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
+
+  // Modals: New Vault, Command Palette (Ctrl+K), Supersede Decision
+  const [showNewVault, setShowNewVault] = useState(false);
+  const [newVaultName, setNewVaultName] = useState("");
+  const [newVaultScope, setNewVaultScope] = useState("personal");
+  const [newVaultFolder, setNewVaultFolder] = useState("");
+
+  const [cmdOpen, setCmdOpen] = useState(false);
+  const [cmdQuery, setCmdQuery] = useState("");
+
+  const [supersedeOpen, setSupersedeOpen] = useState(false);
+  const [supTitle, setSupTitle] = useState("");
+  const [supBody, setSupBody] = useState("");
+
+  // Export AI Rules preview
+  const [exportFormat, setExportFormat] = useState<"claude" | "cursor" | "gemini" | "agents">("claude");
+  const [exportedText, setExportedText] = useState<string | null>(null);
+  const [exportedFilename, setExportedFilename] = useState("CLAUDE.md");
 
   // Quick Note form
   const [title, setTitle] = useState("");
@@ -67,7 +88,7 @@ export default function App() {
 
   const notify = (msg: string) => {
     setToast(msg);
-    setTimeout(() => setToast(null), 4000);
+    setTimeout(() => setToast(null), 3800);
   };
 
   const refreshAll = async () => {
@@ -107,6 +128,45 @@ export default function App() {
     refreshAll();
   }, []);
 
+  // Global Ctrl+K / Cmd+K Command Palette shortcut
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCmdOpen((o) => !o);
+        setCmdQuery("");
+      } else if (e.key === "Escape") {
+        setCmdOpen(false);
+        setShowNewVault(false);
+        setSupersedeOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const openNoteByTitle = async (targetTitle: string) => {
+    const match = graphData?.graph.nodes.find(
+      (n) => n.title.toLowerCase() === targetTitle.trim().toLowerCase()
+    );
+    if (!match) {
+      notify(`Note '[[${targetTitle}]]' does not exist yet.`);
+      return;
+    }
+    setTab("brain");
+    await handleSelectNode(match);
+  };
+
+  const handleSelectNode = async (node: GraphNode) => {
+    setSelectedNode(node);
+    try {
+      const detail = await api.note(node.rel_path);
+      setNoteDetail(detail);
+    } catch (e) {
+      notify(`Could not open note: ${(e as Error).message}`);
+    }
+  };
+
   const handleCreateVault = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
@@ -121,7 +181,7 @@ export default function App() {
       setNewVaultFolder("");
       setSelectedNode(null);
       setNoteDetail(null);
-      notify(`Created & switched to '${res.name}'!`);
+      notify(`Created & opened vault '${res.name}'`);
       await refreshAll();
     } catch (err) {
       notify((err as Error).message);
@@ -134,7 +194,7 @@ export default function App() {
       setSelectedNode(null);
       setNoteDetail(null);
       await refreshAll();
-      notify("Switched active vault!");
+      notify("Switched active vault");
     } catch (err) {
       notify((err as Error).message);
     }
@@ -151,36 +211,18 @@ export default function App() {
   };
 
   const handleInstallAllDetected = async () => {
-    const targets = harnesses.filter((h) => h.installed && !h.connected);
+    const targets = harnesses.filter(
+      (h) => h.installed && !h.connected && h.transport !== "http-mcp"
+    );
     if (targets.length === 0) {
-      notify("All detected AI harnesses are already connected!");
+      notify("All detected local AI harnesses are already connected!");
       return;
     }
     for (const h of targets) {
       await api.installHarness(h.id);
     }
-    notify(`Connected ${targets.length} detected AI harness(es)!`);
+    notify(`Connected ${targets.length} AI harness(es)!`);
     await refreshAll();
-  };
-
-  const handleSelectNode = async (node: GraphNode) => {
-    setSelectedNode(node);
-    try {
-      const detail = await api.note(node.rel_path);
-      setNoteDetail(detail);
-    } catch (e) {
-      notify(`Could not open note: ${(e as Error).message}`);
-    }
-  };
-
-  const handleSearch = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!searchQuery.trim()) {
-      setSearchHits([]);
-      return;
-    }
-    const res = await api.search(searchQuery, filterModule || undefined);
-    setSearchHits(res.hits);
   };
 
   const handleCreateNote = async (e: React.FormEvent) => {
@@ -196,9 +238,7 @@ export default function App() {
           .filter(Boolean),
         actor: "You",
       });
-      notify(
-        `Saved in ${res.chosen_module} (${res.rel_path}) — auto-linked ${res.auto_linked_notes.length} note(s)!`
-      );
+      notify(`Saved to ${res.chosen_module} — auto-linked ${res.auto_linked_notes.length} note(s)`);
       setTitle("");
       setBody("");
       setTags("");
@@ -216,20 +256,8 @@ export default function App() {
       await api.uploadRaw(file.name, text);
       count++;
     }
-    notify(`Auto-organized & linked ${count} dropped file(s)!`);
+    notify(`Auto-organized & linked ${count} file(s)`);
     await refreshAll();
-  };
-
-  const handleHealBrain = async () => {
-    try {
-      const res = await api.healBrain();
-      notify(
-        `Brain Gardener healed ${res.notes_updated} note(s) and added ${res.total_new_links} Obsidian [[link(s)]]!`
-      );
-      await refreshAll();
-    } catch (err) {
-      notify((err as Error).message);
-    }
   };
 
   const handleImportChatFile = async (files: FileList | null) => {
@@ -237,12 +265,53 @@ export default function App() {
     try {
       const text = await files[0].text();
       const res = await api.importChats(text, 50);
-      notify(
-        `Imported ${res.imported_count} conversation(s) from ${res.detected_format} (skipped ${res.skipped_count})!`
-      );
+      notify(`Imported ${res.imported_count} chats from ${res.detected_format}`);
       await refreshAll();
     } catch (err) {
       notify(`Import failed: ${(err as Error).message}`);
+    }
+  };
+
+  const handleHealBrain = async () => {
+    try {
+      const res = await api.healBrain();
+      notify(`Brain Gardener healed ${res.notes_updated} note(s) and added ${res.total_new_links} [[links]]`);
+      await refreshAll();
+    } catch (err) {
+      notify((err as Error).message);
+    }
+  };
+
+  const handleExportRules = async (fmt: "claude" | "cursor" | "gemini" | "agents") => {
+    setExportFormat(fmt);
+    try {
+      const res = await api.exportRules(fmt);
+      setExportedText(res.content);
+      setExportedFilename(res.filename);
+      await navigator.clipboard.writeText(res.content);
+      notify(`Generated & copied ${res.filename} (${res.notes_included} top hub notes)!`);
+    } catch (err) {
+      notify((err as Error).message);
+    }
+  };
+
+  const handleSupersede = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!noteDetail) return;
+    try {
+      const res = await api.supersedeNote({
+        old_rel_path: noteDetail.rel_path,
+        new_title: supTitle.trim(),
+        new_body: supBody.trim(),
+        actor: "MemoryLink Studio",
+      });
+      setSupersedeOpen(false);
+      setSupTitle("");
+      setSupBody("");
+      notify(res.message);
+      await refreshAll();
+    } catch (err) {
+      notify((err as Error).message);
     }
   };
 
@@ -267,7 +336,7 @@ export default function App() {
         },
         ai_permissions: aiPermissions,
       });
-      notify("Settings & AI Firewall saved!");
+      notify("Settings & AI Firewall saved");
       await refreshAll();
     } catch (err) {
       notify((err as Error).message);
@@ -277,7 +346,7 @@ export default function App() {
   const handleUndo = async (snapshotId?: string) => {
     try {
       const res = await api.undo(snapshotId);
-      notify(`Restored: undid ${res.undone.action} on ${res.undone.rel_path}`);
+      notify(`Undid ${res.undone.action} on ${res.undone.rel_path}`);
       await refreshAll();
     } catch (err) {
       notify((err as Error).message);
@@ -296,7 +365,7 @@ export default function App() {
         next_steps: [],
         confirm: true,
       });
-      notify(`Sent to ${msg.to_ai}!`);
+      notify(`Handoff sent to ${msg.to_ai}`);
       setHSubject("");
       setHGoal("");
       setHState("");
@@ -320,7 +389,7 @@ export default function App() {
           .map((k) => k.trim())
           .filter(Boolean),
       });
-      notify(`Created folder & module '${mName}'!`);
+      notify(`Created module '${mName}'`);
       setMName("");
       setMDesc("");
       setMKeywords("");
@@ -330,33 +399,65 @@ export default function App() {
     }
   };
 
-  const mcpSnippet = JSON.stringify(
-    {
-      mcpServers: {
-        memorylink: {
-          command: "MemoryLink.exe",
-          args: ["mcp", "--vault", guide?.vault_path || "./demo-vault"],
-        },
-      },
-    },
-    null,
-    2
-  );
+  // Render Markdown body with interactive clickable [[Wikilinks]]
+  const renderInteractiveBody = (text: string) => {
+    const parts = text.split(/(\[\[[^\[\]]+\]\])/g);
+    return parts.map((part, idx) => {
+      const m = part.match(/^\[\[([^\[\]]+)\]\]$/);
+      if (m) {
+        const inner = m[1];
+        const target = inner.split("|")[0].split("#")[0].trim();
+        const label = inner.includes("|") ? inner.split("|")[1] : target;
+        return (
+          <button key={idx} className="wikilink-pill" onClick={() => openNoteByTitle(target)}>
+            [[{label}]]
+          </button>
+        );
+      }
+      return <React.Fragment key={idx}>{part}</React.Fragment>;
+    });
+  };
+
+  const connectedAiCount = harnesses.filter((h) => h.connected).length;
+  const topHub = useMemo(() => {
+    if (!graphData?.graph.nodes.length) return null;
+    return [...graphData.graph.nodes].sort((a, b) => (b.hub_score || 0) - (a.hub_score || 0))[0];
+  }, [graphData]);
+
+  const cmdMatches = useMemo(() => {
+    const q = cmdQuery.trim().toLowerCase();
+    const nodes = graphData?.graph.nodes || [];
+    if (!q) return nodes.slice(0, 8);
+    return nodes
+      .filter(
+        (n) =>
+          n.title.toLowerCase().includes(q) ||
+          n.module.toLowerCase().includes(q) ||
+          n.tags.some((t) => t.toLowerCase().includes(q))
+      )
+      .slice(0, 10);
+  }, [cmdQuery, graphData]);
 
   return (
-    <div className="layout">
+    <div className="app-shell">
       <aside className="sidebar">
         <div className="brand">
-          <div className="brand-dot" />
+          <div className="brand-logo">M</div>
           <div>
             <h1>MemoryLink</h1>
-            <span>Second Brain Hub</span>
+            <span>Universal AI Second Brain</span>
           </div>
         </div>
 
-        <div className="vault-box">
-          <label className="vault-label">Active Vault</label>
+        <div className="vault-card">
+          <div className="vault-card-top">
+            <span className="eyebrow">ACTIVE VAULT</span>
+            <button className="link-btn" onClick={() => setShowNewVault(true)}>
+              + New
+            </button>
+          </div>
           <select
+            className="vault-select"
             value={guide?.vault_path || ""}
             onChange={(e) => handleSwitchVault(e.target.value)}
           >
@@ -366,574 +467,565 @@ export default function App() {
               </option>
             ))}
           </select>
-          <button
-            className="btn-primary"
-            style={{ width: "100%", marginTop: 6 }}
-            onClick={() => setShowNewVault(true)}
-          >
-            + New Vault
-          </button>
         </div>
 
         <nav className="nav">
           <button className={tab === "brain" ? "active" : ""} onClick={() => setTab("brain")}>
-            🧠 My Brain
-          </button>
-          <button className={tab === "add" ? "active" : ""} onClick={() => setTab("add")}>
-            ✨ Add Note / Drop File
+            <IconGraph /> Knowledge Graph
           </button>
           <button className={tab === "connect" ? "active" : ""} onClick={() => setTab("connect")}>
-            🔌 Connect Your AIs
+            <IconPlug /> AI Harnesses
+            <span className="nav-pill">{connectedAiCount}</span>
+          </button>
+          <button className={tab === "add" ? "active" : ""} onClick={() => setTab("add")}>
+            <IconSpark /> Capture & Import
           </button>
           <button className={tab === "handoffs" ? "active" : ""} onClick={() => setTab("handoffs")}>
-            🤝 AI Handoffs ({handoffs.length})
+            <IconHandoff /> Handoffs
+            {handoffs.length > 0 && <span className="nav-pill">{handoffs.length}</span>}
           </button>
           <button className={tab === "undo" ? "active" : ""} onClick={() => setTab("undo")}>
-            ↩️ History & Undo ({snapshots.length})
+            <IconUndo /> Activity & Undo
           </button>
           <button className={tab === "settings" ? "active" : ""} onClick={() => setTab("settings")}>
-            ⚙️ Settings
+            <IconSettings /> Settings & Firewall
           </button>
           <button className={tab === "help" ? "active" : ""} onClick={() => setTab("help")}>
-            ❓ Help & Manual
+            <IconHelp /> Help & Guide
           </button>
         </nav>
 
-        {guide && (
-          <div className="sidebar-stats">
-            <div>
-              <span>Notes</span>
-              <strong>{guide.total_notes}</strong>
-            </div>
-            <div>
-              <span>Links</span>
-              <strong>{graphData?.health.total_links ?? 0}</strong>
-            </div>
-            <div>
-              <span>Mode</span>
-              <strong>{guide.autonomy}</strong>
-            </div>
-            <div>
-              <span>Watcher</span>
-              <strong>Live</strong>
-            </div>
+        <div className="sidebar-footer">
+          <div className="status-row">
+            <span className="status-dot" />
+            <span>Engine Online · Watcher Live</span>
           </div>
-        )}
+          <div className="status-sub">
+            <IconShield size={13} />
+            <span>
+              {guide?.autonomy || "autopilot"} · SecretGuard {guide?.secret_guard ? "ON" : "OFF"}
+            </span>
+          </div>
+        </div>
       </aside>
 
-      <main className="main">
-        {showNewVault && (
-          <div className="modal-backdrop" onClick={() => setShowNewVault(false)}>
-            <div className="card modal-card" onClick={(e) => e.stopPropagation()}>
-              <h2>Create Your Own Second Brain Vault</h2>
-              <p className="muted">
-                Give your vault any name you like (e.g. <strong>Ian Personal</strong>,{" "}
-                <strong>Company Brain</strong>, or <strong>Client Project</strong>).
-              </p>
-              <form onSubmit={handleCreateVault} className="form">
-                <input
-                  required
-                  autoFocus
-                  placeholder="Vault Name (e.g. My Personal Brain)"
-                  value={newVaultName}
-                  onChange={(e) => setNewVaultName(e.target.value)}
-                />
-                <select value={newVaultScope} onChange={(e) => setNewVaultScope(e.target.value)}>
-                  <option value="personal">Scope: Personal</option>
-                  <option value="organisation">Scope: Organisation / Company</option>
-                  <option value="client">Scope: Client</option>
-                </select>
-                <input
-                  placeholder="Optional custom folder path (leave blank to create next to MemoryLink)"
-                  value={newVaultFolder}
-                  onChange={(e) => setNewVaultFolder(e.target.value)}
-                />
-                <div className="row">
-                  <button type="button" onClick={() => setShowNewVault(false)}>
-                    Cancel
-                  </button>
-                  <button type="submit" className="btn-primary">
-                    Create & Open Vault
-                  </button>
+      <div className="workspace">
+        <header className="topbar">
+          <div className="topbar-left">
+            <span className="crumb-vault">{guide?.vault_name || "MemoryLink"}</span>
+            <span className="crumb-sep">/</span>
+            <span className="crumb-tab">
+              {tab === "brain" && "Knowledge Graph"}
+              {tab === "connect" && "AI Harnesses & Rules Export"}
+              {tab === "add" && "Capture & Chat Importer"}
+              {tab === "handoffs" && "Cross-AI Handoffs"}
+              {tab === "undo" && "Activity & Time-Travel Undo"}
+              {tab === "settings" && "Settings & Permission Firewall"}
+              {tab === "help" && "Help & Trigger Cheat Sheet"}
+            </span>
+          </div>
+
+          <div className="topbar-right">
+            <button className="cmd-trigger" onClick={() => setCmdOpen(true)}>
+              <IconSearch size={14} />
+              <span>Search brain or jump...</span>
+              <kbd>Ctrl K</kbd>
+            </button>
+            <button className="btn-secondary" onClick={handleHealBrain}>
+              Auto-Heal Graph
+            </button>
+          </div>
+        </header>
+
+        <main className="main">
+          {toast && <div className="toast">{toast}</div>}
+          {error && <div className="error-banner">Engine disconnected: {error}</div>}
+
+          {tab === "brain" && (
+            <>
+              <div className="kpi-grid">
+                <div className="kpi-card">
+                  <span className="eyebrow">TOTAL NOTES</span>
+                  <strong>{guide?.total_notes ?? 0}</strong>
+                  <span className="kpi-sub">Obsidian-native Markdown</span>
                 </div>
-              </form>
-            </div>
-          </div>
-        )}
-        {toast && <div className="toast">{toast}</div>}
-        {error && (
-          <div className="error-banner">
-            Connection error: {error}. Please launch <strong>MemoryLink.exe</strong>.
-          </div>
-        )}
-
-        {tab === "brain" && (
-          <div className="panel-grid">
-            <section className="card">
-              <div className="card-header">
-                <h2>Visual Second Brain</h2>
-                <form onSubmit={handleSearch} className="search-bar">
-                  <input
-                    placeholder="Search anything..."
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                  />
-                  <button type="submit">Search</button>
-                </form>
+                <div className="kpi-card">
+                  <span className="eyebrow">GRAPH CONNECTIONS</span>
+                  <strong>{graphData?.health.total_links ?? 0}</strong>
+                  <span className="kpi-sub">
+                    {graphData?.health.orphan_notes.length ?? 0} unlinked orphan(s)
+                  </span>
+                </div>
+                <div className="kpi-card">
+                  <span className="eyebrow">TOP HUB CONCEPT</span>
+                  <strong className="kpi-truncate">{topHub ? topHub.title : "—"}</strong>
+                  <span className="kpi-sub">
+                    {topHub ? `PageRank Score ${topHub.hub_score}` : "Add notes to build hubs"}
+                  </span>
+                </div>
+                <div className="kpi-card">
+                  <span className="eyebrow">CONNECTED AIS</span>
+                  <strong>{connectedAiCount}</strong>
+                  <span className="kpi-sub">Say "Link In" / "Link Out"</span>
+                </div>
               </div>
 
-              <div className="chip-row">
-                <button
-                  className={`chip ${filterModule === null ? "chip-active" : ""}`}
-                  onClick={() => setFilterModule(null)}
-                >
-                  All
-                </button>
-                {guide?.modules.map((m) => (
-                  <button
-                    key={m.id}
-                    className={`chip ${filterModule === m.id ? "chip-active" : ""}`}
-                    style={{ borderColor: moduleColor(m.id) }}
-                    onClick={() => setFilterModule(m.id === filterModule ? null : m.id)}
-                  >
-                    <span className="dot" style={{ background: moduleColor(m.id) }} />
-                    {m.name}
-                  </button>
-                ))}
-              </div>
-
-              {graphData && (
-                <GraphCanvas
-                  nodes={graphData.graph.nodes}
-                  edges={graphData.graph.edges}
-                  selectedId={selectedNode?.id || null}
-                  filterModule={filterModule}
-                  onSelect={handleSelectNode}
-                />
-              )}
-
-              {searchHits.length > 0 && (
-                <div className="hits">
-                  <h3>Search Results</h3>
-                  {searchHits.map((h) => (
-                    <div
-                      key={h.rel_path}
-                      className="hit-item"
-                      onClick={async () => {
-                        const detail = await api.note(h.rel_path);
-                        setNoteDetail(detail);
-                      }}
-                    >
-                      <div className="hit-top">
-                        <strong>{h.title}</strong>
-                        <span className="badge">{h.module}</span>
-                      </div>
-                      <p>{h.excerpt}</p>
+              <div className="panel-grid">
+                <section className="card">
+                  <div className="card-header">
+                    <h2>Interactive Knowledge Graph</h2>
+                    <div className="chip-row">
+                      <button
+                        className={`chip ${filterModule === null ? "chip-active" : ""}`}
+                        onClick={() => setFilterModule(null)}
+                      >
+                        All
+                      </button>
+                      {guide?.modules.map((m) => (
+                        <button
+                          key={m.id}
+                          className={`chip ${filterModule === m.id ? "chip-active" : ""}`}
+                          onClick={() => setFilterModule(m.id === filterModule ? null : m.id)}
+                        >
+                          <span className="dot" style={{ background: moduleColor(m.id) }} />
+                          {m.name}
+                        </button>
+                      ))}
                     </div>
-                  ))}
-                </div>
-              )}
-            </section>
-
-            <section className="card inspector">
-              <h2>Note Reader</h2>
-              {noteDetail ? (
-                <>
-                  <div className="meta-row">
-                    <span
-                      className="badge"
-                      style={{ background: moduleColor(noteDetail.frontmatter.module) }}
-                    >
-                      {noteDetail.frontmatter.module}
-                    </span>
-                    <span className="muted">{noteDetail.rel_path}</span>
                   </div>
-                  <h3>{noteDetail.frontmatter.title}</h3>
-                  {noteDetail.frontmatter.made_by && (
-                    <p className="muted">Created by: {noteDetail.frontmatter.made_by}</p>
+
+                  {graphData && (
+                    <GraphCanvas
+                      nodes={graphData.graph.nodes}
+                      edges={graphData.graph.edges}
+                      selectedId={selectedNode?.id || null}
+                      filterModule={filterModule}
+                      onSelect={handleSelectNode}
+                    />
                   )}
-                  <pre className="note-body">{noteDetail.body}</pre>
-                </>
-              ) : (
-                <p className="muted">
-                  Click any colored circle in your Brain map to read the note and see its Obsidian links.
-                </p>
-              )}
+                </section>
 
-              {graphData && (
-                <div className="health-box">
-                  <div className="card-header" style={{ marginBottom: 6 }}>
-                    <h3 style={{ margin: 0 }}>🌱 Brain Gardener</h3>
-                    <button className="btn-primary btn-sm" onClick={handleHealBrain}>
-                      Auto-Heal & Link
-                    </button>
-                  </div>
-                  <p className="muted" style={{ margin: 0 }}>
-                    Unlinked notes: <strong>{graphData.health.orphan_notes.length}</strong> · Broken links:{" "}
-                    <strong>{graphData.health.broken_links.length}</strong>
-                  </p>
-                </div>
-              )}
-            </section>
-          </div>
-        )}
-
-        {tab === "add" && (
-          <div className="two-col">
-            <section className="card">
-              <h2>Quick Note (Auto-Organized)</h2>
-              <p className="muted">
-                Just write your thought. MemoryLink automatically chooses the right folder and adds Obsidian{" "}
-                <code>[[links]]</code>.
-              </p>
-              <form onSubmit={handleCreateNote} className="form">
-                <input
-                  required
-                  placeholder="Title (e.g. Meeting with Alex)"
-                  value={title}
-                  onChange={(e) => setTitle(e.target.value)}
-                />
-                <select value={moduleHint} onChange={(e) => setModuleHint(e.target.value)}>
-                  <option value="">✨ Let MemoryLink Auto-Organize</option>
-                  {guide?.modules.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      Folder: {m.name}
-                    </option>
-                  ))}
-                </select>
-                <input
-                  placeholder="Tags (optional, comma-separated)"
-                  value={tags}
-                  onChange={(e) => setTags(e.target.value)}
-                />
-                <textarea
-                  required
-                  rows={7}
-                  placeholder="Write anything... Mention existing note titles and MemoryLink will link them automatically!"
-                  value={body}
-                  onChange={(e) => setBody(e.target.value)}
-                />
-                <button type="submit" className="btn-primary">
-                  Save & Auto-Link
-                </button>
-              </form>
-            </section>
-
-            <section className="card">
-              <h2>Drop Files Here (WIKI RAW)</h2>
-              <p className="muted">
-                Drag and drop any <code>.md</code> or <code>.txt</code> files below. MemoryLink files them
-                automatically into the right module and connects them to your Brain.
-              </p>
-              <label
-                className={`dropzone ${dragActive ? "dropzone-active" : ""}`}
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  setDragActive(true);
-                }}
-                onDragLeave={() => setDragActive(false)}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  setDragActive(false);
-                  handleFiles(e.dataTransfer.files);
-                }}
-              >
-                <input
-                  type="file"
-                  multiple
-                  accept=".md,.txt"
-                  style={{ display: "none" }}
-                  onChange={(e) => handleFiles(e.target.files)}
-                />
-                <strong>Drop .md or .txt files here</strong>
-                <span className="muted">or click to browse your computer</span>
-              </label>
-
-              <h2 style={{ marginTop: 22 }}>📥 Import ChatGPT / Claude History</h2>
-              <p className="muted">
-                Upload your <code>conversations.json</code> export from ChatGPT or Claude to turn past AI chats
-                into an interlinked Second Brain in seconds.
-              </p>
-              <label className="dropzone" style={{ padding: "24px 16px" }}>
-                <input
-                  type="file"
-                  accept=".json"
-                  style={{ display: "none" }}
-                  onChange={(e) => handleImportChatFile(e.target.files)}
-                />
-                <strong>Select conversations.json (ChatGPT or Claude)</strong>
-                <span className="muted">Auto-classifies, links [[concepts]], and blocks secrets</span>
-              </label>
-            </section>
-          </div>
-        )}
-
-        {tab === "connect" && (
-          <div className="two-col">
-            <section className="card">
-              <div className="card-header">
-                <h2>Auto-Detected AI Harnesses</h2>
-                <button className="btn-primary" onClick={handleInstallAllDetected}>
-                  Connect All Detected
-                </button>
-              </div>
-              <p className="muted">
-                MemoryLink automatically scans your PC for installed AIs. Click <strong>Connect</strong> to
-                install MCP safely (existing configs are backed up automatically):
-              </p>
-              <div className="list" style={{ marginBottom: 16 }}>
-                {harnesses.map((h) => (
-                  <div key={h.id} className="list-row">
-                    <div>
-                      <strong>{h.name}</strong>{" "}
-                      <span
-                        className="badge"
-                        style={{
-                          background: h.connected
-                            ? "#34d399"
-                            : h.installed
-                            ? "#38bdf8"
-                            : "#334155",
-                          color: h.connected || h.installed ? "#0b1020" : "#94a3b8",
+                <section className="card inspector">
+                  <div className="card-header">
+                    <h2>Note Inspector</h2>
+                    {noteDetail && (
+                      <button
+                        className="btn-ghost"
+                        onClick={() => {
+                          setSupTitle(`${noteDetail.frontmatter.title} (Updated)`);
+                          setSupBody("");
+                          setSupersedeOpen(true);
                         }}
                       >
-                        {h.connected ? "Connected" : h.installed ? "Detected" : "Not Found"}
-                      </span>
-                      <div className="muted" style={{ fontSize: 11, marginTop: 2 }}>
-                        {h.config_path}
+                        Supersede
+                      </button>
+                    )}
+                  </div>
+
+                  {noteDetail ? (
+                    <>
+                      <div className="meta-row">
+                        <span
+                          className="module-tag"
+                          style={{
+                            color: moduleColor(noteDetail.frontmatter.module),
+                            borderColor: `${moduleColor(noteDetail.frontmatter.module)}44`,
+                          }}
+                        >
+                          {noteDetail.frontmatter.module}
+                        </span>
+                        {noteDetail.frontmatter.status === "superseded" && (
+                          <span className="status-superseded">Superseded</span>
+                        )}
+                        <span className="muted">{noteDetail.rel_path}</span>
+                      </div>
+                      <h3 className="note-title">{noteDetail.frontmatter.title}</h3>
+                      {noteDetail.frontmatter.made_by && (
+                        <p className="muted" style={{ marginTop: 0 }}>
+                          Author: {noteDetail.frontmatter.made_by}
+                        </p>
+                      )}
+                      <div className="note-body">{renderInteractiveBody(noteDetail.body)}</div>
+                    </>
+                  ) : (
+                    <div className="empty-state">
+                      <p>Select any node in the graph or press <kbd>Ctrl K</kbd> to inspect a note.</p>
+                      <p className="muted">
+                        Clickable <code>[[wikilinks]]</code> inside notes let you jump across your Second Brain
+                        like Obsidian.
+                      </p>
+                    </div>
+                  )}
+                </section>
+              </div>
+            </>
+          )}
+
+          {tab === "connect" && (
+            <div className="two-col">
+              <section className="card">
+                <div className="card-header">
+                  <h2>Detected AI Harnesses</h2>
+                  <button className="btn-primary" onClick={handleInstallAllDetected}>
+                    Connect All Detected
+                  </button>
+                </div>
+                <p className="muted">
+                  Auto-detects installed AI apps on Windows, macOS, and Linux. Existing configs are backed up
+                  safely before connecting.
+                </p>
+                <div className="list">
+                  {harnesses.map((h) => (
+                    <div key={h.id} className="list-row">
+                      <div>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                          <strong>{h.name}</strong>
+                          <span
+                            className={`pill ${
+                              h.connected ? "pill-green" : h.installed ? "pill-blue" : "pill-muted"
+                            }`}
+                          >
+                            {h.connected ? "Connected" : h.installed ? "Detected" : "Not Found"}
+                          </span>
+                        </div>
+                        <div className="muted mono-xs">{h.config_path}</div>
+                      </div>
+                      <button
+                        className={h.connected ? "btn-secondary btn-sm" : "btn-primary btn-sm"}
+                        onClick={() => {
+                          if (h.transport === "http-mcp") {
+                            navigator.clipboard.writeText("http://127.0.0.1:3456/mcp");
+                            notify("Copied ChatGPT HTTP MCP URL: http://127.0.0.1:3456/mcp");
+                          } else {
+                            handleInstallHarness(h.id);
+                          }
+                        }}
+                      >
+                        {h.transport === "http-mcp"
+                          ? "Copy URL"
+                          : h.connected
+                          ? "Reconnect"
+                          : "Connect"}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </section>
+
+              <div className="stack">
+                <section className="card">
+                  <h2>1-Click Export AI Rules</h2>
+                  <p className="muted">
+                    Compile your top PageRank hub notes, agents, and skills into a portable rules file for any
+                    coding repo:
+                  </p>
+                  <div className="chip-row" style={{ marginBottom: 12 }}>
+                    <button
+                      className={exportFormat === "claude" ? "btn-primary btn-sm" : "btn-secondary btn-sm"}
+                      onClick={() => handleExportRules("claude")}
+                    >
+                      CLAUDE.md
+                    </button>
+                    <button
+                      className={exportFormat === "cursor" ? "btn-primary btn-sm" : "btn-secondary btn-sm"}
+                      onClick={() => handleExportRules("cursor")}
+                    >
+                      .cursorrules
+                    </button>
+                    <button
+                      className={exportFormat === "gemini" ? "btn-primary btn-sm" : "btn-secondary btn-sm"}
+                      onClick={() => handleExportRules("gemini")}
+                    >
+                      GEMINI.md
+                    </button>
+                    <button
+                      className={exportFormat === "agents" ? "btn-primary btn-sm" : "btn-secondary btn-sm"}
+                      onClick={() => handleExportRules("agents")}
+                    >
+                      AGENTS.md
+                    </button>
+                  </div>
+                  {exportedText && (
+                    <>
+                      <div className="muted" style={{ marginBottom: 6 }}>
+                        Copied <strong>{exportedFilename}</strong> to clipboard:
+                      </div>
+                      <pre className="code-block">{exportedText}</pre>
+                    </>
+                  )}
+                </section>
+
+                <section className="card">
+                  <h2>Add Custom Module</h2>
+                  <form onSubmit={handleAddModule} className="form">
+                    <input
+                      required
+                      placeholder="Module Name (e.g. Projects, CRM, Research)"
+                      value={mName}
+                      onChange={(e) => setMName(e.target.value)}
+                    />
+                    <input
+                      required
+                      placeholder="Description"
+                      value={mDesc}
+                      onChange={(e) => setMDesc(e.target.value)}
+                    />
+                    <input
+                      placeholder="Auto-classify keywords (comma-separated)"
+                      value={mKeywords}
+                      onChange={(e) => setMKeywords(e.target.value)}
+                    />
+                    <button type="submit" className="btn-secondary">
+                      Create Module
+                    </button>
+                  </form>
+                </section>
+              </div>
+            </div>
+          )}
+
+          {tab === "add" && (
+            <div className="two-col">
+              <section className="card">
+                <h2>Quick Capture (Auto-Organized)</h2>
+                <p className="muted">
+                  Notes are automatically routed to the right module and linked with Obsidian{" "}
+                  <code>[[wikilinks]]</code>.
+                </p>
+                <form onSubmit={handleCreateNote} className="form">
+                  <input
+                    required
+                    placeholder="Title"
+                    value={title}
+                    onChange={(e) => setTitle(e.target.value)}
+                  />
+                  <select value={moduleHint} onChange={(e) => setModuleHint(e.target.value)}>
+                    <option value="">Auto-Classify Module</option>
+                    {guide?.modules.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.name} ({m.folder})
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    placeholder="Tags (comma-separated)"
+                    value={tags}
+                    onChange={(e) => setTags(e.target.value)}
+                  />
+                  <textarea
+                    required
+                    rows={7}
+                    placeholder="Write Markdown content..."
+                    value={body}
+                    onChange={(e) => setBody(e.target.value)}
+                  />
+                  <button type="submit" className="btn-primary">
+                    Save & Auto-Link
+                  </button>
+                </form>
+              </section>
+
+              <div className="stack">
+                <section className="card">
+                  <h2>Import ChatGPT / Claude History</h2>
+                  <p className="muted">
+                    Upload your <code>conversations.json</code> export to convert past AI chats into an
+                    interlinked Second Brain.
+                  </p>
+                  <label className="dropzone">
+                    <input
+                      type="file"
+                      accept=".json"
+                      style={{ display: "none" }}
+                      onChange={(e) => handleImportChatFile(e.target.files)}
+                    />
+                    <strong>Select conversations.json</strong>
+                    <span className="muted">Supports ChatGPT & Claude exports</span>
+                  </label>
+                </section>
+
+                <section className="card">
+                  <h2>Drop Files into WIKI RAW</h2>
+                  <label
+                    className={`dropzone ${dragActive ? "dropzone-active" : ""}`}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setDragActive(true);
+                    }}
+                    onDragLeave={() => setDragActive(false)}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      setDragActive(false);
+                      handleFiles(e.dataTransfer.files);
+                    }}
+                  >
+                    <input
+                      type="file"
+                      multiple
+                      accept=".md,.txt"
+                      style={{ display: "none" }}
+                      onChange={(e) => handleFiles(e.target.files)}
+                    />
+                    <strong>Drop .md or .txt files here</strong>
+                    <span className="muted">Auto-classified & linked live</span>
+                  </label>
+                </section>
+              </div>
+            </div>
+          )}
+
+          {tab === "handoffs" && (
+            <div className="two-col">
+              <section className="card">
+                <h2>Send Cross-AI Handoff</h2>
+                <form onSubmit={handleSendHandoff} className="form">
+                  <div className="row">
+                    <input value={hFrom} onChange={(e) => setHFrom(e.target.value)} placeholder="From AI" />
+                    <input value={hTo} onChange={(e) => setHTo(e.target.value)} placeholder="To AI" />
+                  </div>
+                  <input
+                    required
+                    value={hSubject}
+                    onChange={(e) => setHSubject(e.target.value)}
+                    placeholder="Subject"
+                  />
+                  <input
+                    required
+                    value={hGoal}
+                    onChange={(e) => setHGoal(e.target.value)}
+                    placeholder="Goal"
+                  />
+                  <textarea
+                    required
+                    rows={4}
+                    value={hState}
+                    onChange={(e) => setHState(e.target.value)}
+                    placeholder="Current state & next steps..."
+                  />
+                  <button type="submit" className="btn-primary">
+                    Send Handoff
+                  </button>
+                </form>
+              </section>
+
+              <section className="card">
+                <h2>Handoff Mailbox</h2>
+                <div className="list">
+                  {handoffs.length === 0 && <p className="muted">No cross-AI handoffs yet.</p>}
+                  {handoffs.map((h) => (
+                    <div key={h.id} className="list-row">
+                      <div>
+                        <strong>{h.subject}</strong>
+                        <div className="muted">
+                          {h.from_ai} → {h.to_ai} · {h.goal}
+                        </div>
+                      </div>
+                      <span className="pill pill-blue">{h.status}</span>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            </div>
+          )}
+
+          {tab === "undo" && (
+            <section className="card">
+              <div className="card-header">
+                <h2>Activity Timeline & 1-Click Undo</h2>
+                <button className="btn-danger" onClick={() => handleUndo()}>
+                  Undo Last Change
+                </button>
+              </div>
+              <div className="list">
+                {snapshots.length === 0 && <p className="muted">No snapshots recorded yet.</p>}
+                {snapshots.map((s) => (
+                  <div key={s.id} className="list-row">
+                    <div>
+                      <strong>{s.actor}</strong> <span className="pill pill-muted">{s.action}</span>
+                      <div className="muted mono-xs">
+                        {s.rel_path} · {new Date(s.timestamp).toLocaleString()}
                       </div>
                     </div>
-                    <button
-                      className={h.connected ? "btn-sm" : "btn-primary btn-sm"}
-                      onClick={() => {
-                        if (h.transport === "http-mcp") {
-                          navigator.clipboard.writeText("http://127.0.0.1:3456/mcp");
-                          notify("Copied ChatGPT HTTP MCP URL: http://127.0.0.1:3456/mcp");
-                        } else {
-                          handleInstallHarness(h.id);
-                        }
-                      }}
-                    >
-                      {h.transport === "http-mcp"
-                        ? "Copy MCP URL"
-                        : h.connected
-                        ? "Reconnect"
-                        : "1-Click Connect"}
+                    <button className="btn-secondary btn-sm" onClick={() => handleUndo(s.id)}>
+                      Restore
                     </button>
                   </div>
                 ))}
               </div>
-
-              <h3>Simple Triggers Inside Any AI</h3>
-              <div className="list" style={{ marginBottom: 14 }}>
-                <div className="list-row">
-                  <div>
-                    <strong>Say: "Link In"</strong>
-                    <div className="muted">Loads your Second Brain context & pending AI handoffs.</div>
-                  </div>
-                </div>
-                <div className="list-row">
-                  <div>
-                    <strong>Say: "Link Out"</strong>
-                    <div className="muted">Saves session + extracts skills/knowledge + Obsidian [[links]] in 1 shot.</div>
-                  </div>
-                </div>
-                <div className="list-row">
-                  <div>
-                    <strong>Say: "Link This" · "Link to Claude" · "Unlink Last"</strong>
-                    <div className="muted">Quick save, pass task to another AI, or 1-click undo.</div>
-                  </div>
-                </div>
-              </div>
-
-              <details>
-                <summary className="muted" style={{ cursor: "pointer", marginBottom: 8 }}>
-                  Manual MCP Config JSON (for other AI tools)
-                </summary>
-                <pre className="code-block">{mcpSnippet}</pre>
-                <button
-                  className="btn-sm"
-                  onClick={() => {
-                    navigator.clipboard.writeText(mcpSnippet);
-                    notify("Copied MCP config!");
-                  }}
-                >
-                  Copy JSON
-                </button>
-              </details>
             </section>
+          )}
 
-            <section className="card">
-              <h2>Add a Custom Folder / Module</h2>
-              <p className="muted">Expand your Second Brain with your own categories (Projects, CRM, Journal...)</p>
-              <form onSubmit={handleAddModule} className="form">
-                <input
-                  required
-                  placeholder="Module Name (e.g. Projects)"
-                  value={mName}
-                  onChange={(e) => setMName(e.target.value)}
-                />
-                <input
-                  required
-                  placeholder="What goes inside this module?"
-                  value={mDesc}
-                  onChange={(e) => setMDesc(e.target.value)}
-                />
-                <input
-                  placeholder="Auto-sort keywords (e.g. milestone, deadline, launch)"
-                  value={mKeywords}
-                  onChange={(e) => setMKeywords(e.target.value)}
-                />
-                <button type="submit" className="btn-primary">
-                  Add Module
-                </button>
-              </form>
-            </section>
-          </div>
-        )}
+          {tab === "settings" && (
+            <div className="two-col">
+              <section className="card">
+                <h2>Vault Engine Settings</h2>
+                <form onSubmit={handleSaveSettings} className="form">
+                  <label className="field-label">
+                    Automation Mode
+                    <select value={autonomy} onChange={(e) => setAutonomy(e.target.value)}>
+                      <option value="autopilot">Autopilot (Auto-save & link + 1-Click Undo)</option>
+                      <option value="inbox">Inbox (Stage drafts in _Inbox/ for review)</option>
+                      <option value="strict">Strict (Require explicit approval per write)</option>
+                    </select>
+                  </label>
 
-        {tab === "handoffs" && (
-          <div className="two-col">
-            <section className="card">
-              <h2>Pass Work Between AIs</h2>
-              <form onSubmit={handleSendHandoff} className="form">
-                <div className="row">
-                  <input value={hFrom} onChange={(e) => setHFrom(e.target.value)} placeholder="From AI" />
-                  <input value={hTo} onChange={(e) => setHTo(e.target.value)} placeholder="To AI" />
-                </div>
-                <input
-                  required
-                  value={hSubject}
-                  onChange={(e) => setHSubject(e.target.value)}
-                  placeholder="Task title"
-                />
-                <input
-                  required
-                  value={hGoal}
-                  onChange={(e) => setHGoal(e.target.value)}
-                  placeholder="Goal"
-                />
-                <textarea
-                  required
-                  rows={4}
-                  value={hState}
-                  onChange={(e) => setHState(e.target.value)}
-                  placeholder="What's done and what's next..."
-                />
-                <button type="submit" className="btn-primary">
-                  Send Handoff
-                </button>
-              </form>
-            </section>
+                  <label className="toggle-row">
+                    <input
+                      type="checkbox"
+                      checked={autoLink}
+                      onChange={(e) => setAutoLink(e.target.checked)}
+                    />
+                    <span>Automatic Obsidian [[wikilinking]]</span>
+                  </label>
 
-            <section className="card">
-              <h2>Recent Handoffs</h2>
-              <div className="list">
-                {handoffs.length === 0 && <p className="muted">No handoffs yet.</p>}
-                {handoffs.map((h) => (
-                  <div key={h.id} className="list-row">
-                    <div>
-                      <strong>{h.subject}</strong>
-                      <div className="muted">
-                        {h.from_ai} → {h.to_ai} · {h.goal}
-                      </div>
+                  <label className="toggle-row">
+                    <input
+                      type="checkbox"
+                      checked={secretGuard}
+                      onChange={(e) => setSecretGuard(e.target.checked)}
+                    />
+                    <span>SecretGuard (Block API keys & tokens)</span>
+                  </label>
+
+                  <label className="field-label">
+                    Optional AI Summary Provider
+                    <select value={llmProvider} onChange={(e) => setLlmProvider(e.target.value)}>
+                      <option value="none">Offline / Local Only</option>
+                      <option value="ollama">Local Ollama</option>
+                      <option value="openai">OpenAI Compatible API</option>
+                    </select>
+                  </label>
+
+                  {llmProvider !== "none" && (
+                    <div className="row">
+                      <input
+                        value={llmEndpoint}
+                        onChange={(e) => setLlmEndpoint(e.target.value)}
+                        placeholder="Endpoint URL"
+                      />
+                      <input
+                        value={llmModel}
+                        onChange={(e) => setLlmModel(e.target.value)}
+                        placeholder="Model"
+                      />
                     </div>
-                    <span className="badge">{h.status}</span>
-                  </div>
-                ))}
-              </div>
-            </section>
-          </div>
-        )}
+                  )}
 
-        {tab === "undo" && (
-          <section className="card">
-            <div className="card-header">
-              <h2>Recent Activity & 1-Click Undo</h2>
-              <button className="btn-danger" onClick={() => handleUndo()}>
-                Undo Last Change
-              </button>
-            </div>
-            <div className="list">
-              {snapshots.length === 0 && <p className="muted">No recent changes yet.</p>}
-              {snapshots.map((s) => (
-                <div key={s.id} className="list-row">
-                  <div>
-                    <strong>{s.actor}</strong> · <span className="badge">{s.action}</span>
-                    <div className="muted">
-                      {s.rel_path} · {new Date(s.timestamp).toLocaleString()}
-                    </div>
-                  </div>
-                  <button className="btn-sm" onClick={() => handleUndo(s.id)}>
-                    Undo
+                  <button type="submit" className="btn-primary">
+                    Save Settings & Firewall
                   </button>
-                </div>
-              ))}
-            </div>
-          </section>
-        )}
+                </form>
+              </section>
 
-        {tab === "settings" && (
-          <section className="card" style={{ maxWidth: 680 }}>
-            <h2>MemoryLink Settings</h2>
-            <p className="muted">No config files to edit — change how MemoryLink works right here.</p>
-            <form onSubmit={handleSaveSettings} className="form">
-              <label className="field-label">
-                Automation Mode
-                <select value={autonomy} onChange={(e) => setAutonomy(e.target.value)}>
-                  <option value="autopilot">Autopilot (Auto-save & link with 1-click Undo)</option>
-                  <option value="inbox">Inbox (Save drafts to _Inbox/ for review)</option>
-                  <option value="strict">Strict (Ask permission before every write)</option>
-                </select>
-              </label>
-
-              <label className="toggle-row">
-                <input type="checkbox" checked={autoLink} onChange={(e) => setAutoLink(e.target.checked)} />
-                <span>Automatically create Obsidian [[wikilinks]] between related notes</span>
-              </label>
-
-              <label className="toggle-row">
-                <input
-                  type="checkbox"
-                  checked={secretGuard}
-                  onChange={(e) => setSecretGuard(e.target.checked)}
-                />
-                <span>SecretGuard (Block API keys & passwords from being saved)</span>
-              </label>
-
-              <label className="field-label">
-                AI Smart Summary Provider (Optional)
-                <select value={llmProvider} onChange={(e) => setLlmProvider(e.target.value)}>
-                  <option value="none">Offline / Local Only (Fast, Zero API Key)</option>
-                  <option value="ollama">Local Ollama (Free, Private)</option>
-                  <option value="openai">OpenAI Compatible API</option>
-                </select>
-              </label>
-
-              {llmProvider !== "none" && (
-                <div className="row">
-                  <input
-                    value={llmEndpoint}
-                    onChange={(e) => setLlmEndpoint(e.target.value)}
-                    placeholder="API Endpoint URL"
-                  />
-                  <input
-                    value={llmModel}
-                    onChange={(e) => setLlmModel(e.target.value)}
-                    placeholder="Model name (e.g. llama3.2, gpt-4o-mini)"
-                  />
-                </div>
-              )}
-
-              <div className="health-box">
-                <h3>🛡️ Per-AI Permission Firewall</h3>
-                <p className="muted">Control which AI harnesses can read or write to this vault:</p>
+              <section className="card">
+                <h2>Per-AI Permission Firewall</h2>
+                <p className="muted">Control read and write access for each AI harness on this vault:</p>
                 <div className="list">
                   {aiPermissions.map((rule) => (
                     <div key={rule.ai_name} className="list-row">
                       <strong>{rule.ai_name}</strong>
-                      <div style={{ display: "flex", gap: 16 }}>
-                        <label className="toggle-row" style={{ fontSize: 13 }}>
+                      <div style={{ display: "flex", gap: 18 }}>
+                        <label className="toggle-row">
                           <input
                             type="checkbox"
                             checked={rule.can_read}
@@ -941,7 +1033,7 @@ export default function App() {
                           />
                           <span>Read</span>
                         </label>
-                        <label className="toggle-row" style={{ fontSize: 13 }}>
+                        <label className="toggle-row">
                           <input
                             type="checkbox"
                             checked={rule.can_write}
@@ -953,119 +1045,184 @@ export default function App() {
                     </div>
                   ))}
                 </div>
-              </div>
+              </section>
+            </div>
+          )}
 
-              <button type="submit" className="btn-primary">
-                Save Settings & Firewall
-              </button>
-            </form>
-          </section>
-        )}
+          {tab === "help" && (
+            <div className="two-col">
+              <section className="card">
+                <h2>Trigger Cheat Sheet (Say Inside Any AI)</h2>
+                <div className="list">
+                  <div className="list-row">
+                    <strong>"Link In"</strong>
+                    <span className="muted">Load context & pending handoffs</span>
+                  </div>
+                  <div className="list-row">
+                    <strong>"Link Out"</strong>
+                    <span className="muted">Save session + learnings + Obsidian [[links]]</span>
+                  </div>
+                  <div className="list-row">
+                    <strong>"Link This"</strong>
+                    <span className="muted">Quickly save & auto-link one fact or idea</span>
+                  </div>
+                  <div className="list-row">
+                    <strong>"Link to Claude / Gemini / Codex"</strong>
+                    <span className="muted">Hand off your current task to another AI</span>
+                  </div>
+                  <div className="list-row">
+                    <strong>"Unlink Last"</strong>
+                    <span className="muted">1-click undo of the last MemoryLink save</span>
+                  </div>
+                </div>
+              </section>
 
-        {tab === "help" && (
-          <div className="two-col">
-            <section className="card">
-              <h2>📖 Quick User Manual (3 Simple Steps)</h2>
-              <div className="list">
-                <div className="list-row" style={{ flexDirection: "column", alignItems: "flex-start" }}>
-                  <strong>Step 1 — Connect Your AI Harness (Once)</strong>
-                  <p className="muted" style={{ margin: "4px 0 0" }}>
-                    Go to <strong>🔌 Connect Your AIs</strong>, click <strong>Copy MCP Config</strong>, and
-                    paste it into Claude, Antigravity, Cursor, ChatGPT, or Hermes. MemoryLink automatically
-                    teaches the AI your trigger phrases on connect.
-                  </p>
-                </div>
-                <div className="list-row" style={{ flexDirection: "column", alignItems: "flex-start" }}>
-                  <strong>Step 2 — Say "Link In" to Start & "Link Out" When Done</strong>
-                  <p className="muted" style={{ margin: "4px 0 0" }}>
-                    You never need to type notes manually! Say <strong>"Link In"</strong> (or{" "}
-                    <code>/link-in</code>) to load your context, and <strong>"Link Out"</strong> (or{" "}
-                    <code>/link-out</code>) when you finish—MemoryLink automatically saves the session,
-                    extracts reusable skills & knowledge, and links them with Obsidian{" "}
-                    <code>[[wikilinks]]</code>.
-                  </p>
-                </div>
-                <div className="list-row" style={{ flexDirection: "column", alignItems: "flex-start" }}>
-                  <strong>Step 3 — View Your Growing Brain Anytime</strong>
-                  <p className="muted" style={{ margin: "4px 0 0" }}>
-                    Open <strong>🧠 My Brain</strong> here (or open your vault folder in <strong>Obsidian</strong>)
-                    to explore your connected notes—or drop raw files into <code>00_Wiki_Raw/</code>.
-                  </p>
-                </div>
-              </div>
-
-              <h2 style={{ marginTop: 20 }}>⚡ Trigger Cheat Sheet (Say Inside Any AI)</h2>
-              <div className="list">
-                <div className="list-row">
-                  <strong>"Link In"</strong>
-                  <span className="muted">Load context & pending handoffs</span>
-                </div>
-                <div className="list-row">
-                  <strong>"Link Out"</strong>
-                  <span className="muted">Save session + learnings + Obsidian [[links]]</span>
-                </div>
-                <div className="list-row">
-                  <strong>"Link This"</strong>
-                  <span className="muted">Quickly save & auto-link one fact or idea</span>
-                </div>
-                <div className="list-row">
-                  <strong>"Link to Claude / Gemini / Codex"</strong>
-                  <span className="muted">Hand off your current task to another AI</span>
-                </div>
-                <div className="list-row">
-                  <strong>"Unlink Last"</strong>
-                  <span className="muted">1-click undo of the last MemoryLink save</span>
-                </div>
-              </div>
-            </section>
-
-            <section className="card">
-              <h2>🗂️ What Each Folder Does</h2>
-              <div className="list">
-                <div className="list-row">
-                  <div>
+              <section className="card">
+                <h2>Modular Second Brain Structure</h2>
+                <div className="list">
+                  <div className="list-row">
                     <strong>00_Wiki_Raw/</strong>
-                    <div className="muted">Drop raw files here — MemoryLink auto-watches & organizes them live.</div>
+                    <span className="muted">Auto-watched raw intake folder</span>
                   </div>
-                </div>
-                <div className="list-row">
-                  <div>
+                  <div className="list-row">
                     <strong>01_Agents/</strong>
-                    <div className="muted">AI personas, roles, and system instructions.</div>
+                    <span className="muted">AI roles, personas & handoff rules</span>
                   </div>
-                </div>
-                <div className="list-row">
-                  <div>
+                  <div className="list-row">
                     <strong>02_Skills/</strong>
-                    <div className="muted">Reusable workflows, SOPs, checklists, and playbooks.</div>
+                    <span className="muted">Reusable workflows, SOPs & playbooks</span>
                   </div>
-                </div>
-                <div className="list-row">
-                  <div>
+                  <div className="list-row">
                     <strong>03_Knowledges/</strong>
-                    <div className="muted">Evergreen wiki notes, concepts, architecture, and decisions.</div>
+                    <span className="muted">Evergreen wiki notes, concepts & decisions</span>
                   </div>
-                </div>
-                <div className="list-row">
-                  <div>
+                  <div className="list-row">
                     <strong>04_Memories/</strong>
-                    <div className="muted">Session logs, preferences, and Cross-AI Handoffs.</div>
+                    <span className="muted">Sessions, preferences & Cross-AI Handoffs</span>
                   </div>
                 </div>
-                <div className="list-row">
+              </section>
+            </div>
+          )}
+        </main>
+      </div>
+
+      {/* Global Ctrl+K Command Palette */}
+      {cmdOpen && (
+        <div className="modal-backdrop" onClick={() => setCmdOpen(false)}>
+          <div className="cmd-palette" onClick={(e) => e.stopPropagation()}>
+            <div className="cmd-input-row">
+              <IconSearch size={16} />
+              <input
+                autoFocus
+                placeholder="Search notes, modules, or tags..."
+                value={cmdQuery}
+                onChange={(e) => setCmdQuery(e.target.value)}
+              />
+              <kbd>ESC</kbd>
+            </div>
+            <div className="cmd-list">
+              {cmdMatches.map((n) => (
+                <button
+                  key={n.id}
+                  className="cmd-item"
+                  onClick={() => {
+                    setCmdOpen(false);
+                    setTab("brain");
+                    handleSelectNode(n);
+                  }}
+                >
                   <div>
-                    <strong>🛡️ Safety & 1-Click Undo</strong>
-                    <div className="muted">
-                      SecretGuard blocks API keys/passwords automatically. Made a mistake? Go to{" "}
-                      <strong>↩️ History & Undo</strong> to restore any file in 1 click.
-                    </div>
+                    <strong>{n.title}</strong>
+                    <span className="muted mono-xs" style={{ marginLeft: 8 }}>
+                      {n.rel_path}
+                    </span>
                   </div>
+                  <span className="pill pill-muted">Hub {n.hub_score}</span>
+                </button>
+              ))}
+              {cmdMatches.length === 0 && (
+                <div className="muted" style={{ padding: 16 }}>
+                  No matching notes found.
                 </div>
-              </div>
-            </section>
+              )}
+            </div>
           </div>
-        )}
-      </main>
+        </div>
+      )}
+
+      {/* New Vault Modal */}
+      {showNewVault && (
+        <div className="modal-backdrop" onClick={() => setShowNewVault(false)}>
+          <div className="card modal-card" onClick={(e) => e.stopPropagation()}>
+            <h2>Create New Second Brain Vault</h2>
+            <form onSubmit={handleCreateVault} className="form">
+              <input
+                required
+                autoFocus
+                placeholder="Vault Name (e.g. Ian Personal, Acme Studio)"
+                value={newVaultName}
+                onChange={(e) => setNewVaultName(e.target.value)}
+              />
+              <select value={newVaultScope} onChange={(e) => setNewVaultScope(e.target.value)}>
+                <option value="personal">Scope: Personal</option>
+                <option value="organisation">Scope: Organisation</option>
+                <option value="client">Scope: Client</option>
+              </select>
+              <input
+                placeholder="Optional custom folder path"
+                value={newVaultFolder}
+                onChange={(e) => setNewVaultFolder(e.target.value)}
+              />
+              <div className="row">
+                <button type="button" className="btn-secondary" onClick={() => setShowNewVault(false)}>
+                  Cancel
+                </button>
+                <button type="submit" className="btn-primary">
+                  Create Vault
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Temporal Supersede Modal */}
+      {supersedeOpen && noteDetail && (
+        <div className="modal-backdrop" onClick={() => setSupersedeOpen(false)}>
+          <div className="card modal-card" onClick={(e) => e.stopPropagation()}>
+            <h2>Supersede "{noteDetail.frontmatter.title}"</h2>
+            <p className="muted">
+              Creates a fresh updated note and marks the old one <code>superseded</code> so AIs always
+              prioritize the latest truth.
+            </p>
+            <form onSubmit={handleSupersede} className="form">
+              <input
+                required
+                autoFocus
+                placeholder="New Note Title"
+                value={supTitle}
+                onChange={(e) => setSupTitle(e.target.value)}
+              />
+              <textarea
+                required
+                rows={5}
+                placeholder="Updated decision or knowledge..."
+                value={supBody}
+                onChange={(e) => setSupBody(e.target.value)}
+              />
+              <div className="row">
+                <button type="button" className="btn-secondary" onClick={() => setSupersedeOpen(false)}>
+                  Cancel
+                </button>
+                <button type="submit" className="btn-primary">
+                  Supersede & Link
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -1,4 +1,5 @@
 pub mod close_loop;
+pub mod exporter;
 pub mod importer;
 pub mod llm;
 pub mod watcher;
@@ -12,6 +13,7 @@ use std::path::Path;
 use walkdir::WalkDir;
 
 pub use close_loop::{CloseLoopEngine, CloseLoopReport, CloseLoopRequest, ExtractedLearning};
+pub use exporter::{AiRulesExporter, ExportRulesResult, SupersedeRequest, SupersedeResult};
 pub use importer::{ChatImporter, ImportSummary};
 pub use llm::LlmEnrichment;
 pub use watcher::{process_single_raw_file, WikiRawWatcher};

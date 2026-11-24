@@ -5,7 +5,9 @@ use ml_core::{
     SendHandoffRequest, Vault, VaultScope,
 };
 use ml_graph::{BrainGardener, KnowledgeGraph};
-use ml_ingest::{ChatImporter, IngestRequest, SmartOrganizer, WikiRawWatcher};
+use ml_ingest::{
+    AiRulesExporter, ChatImporter, IngestRequest, SmartOrganizer, SupersedeRequest, WikiRawWatcher,
+};
 use ml_mcp::McpServer;
 use ml_search::SearchEngine;
 use serde::{Deserialize, Serialize};
@@ -524,6 +526,16 @@ impl StudioServer {
                 let summary =
                     ChatImporter::import_json(&vault, &payload.raw_json, payload.max_conversations)?;
                 Ok(serde_json::to_value(summary)?)
+            }
+            (&Method::Get, "/api/export-rules") => {
+                let fmt = query_param(query, "format").unwrap_or_else(|| "claude".to_string());
+                let res = AiRulesExporter::export(&vault, &fmt)?;
+                Ok(serde_json::to_value(res)?)
+            }
+            (&Method::Post, "/api/supersede") => {
+                let payload: SupersedeRequest = read_json(req)?;
+                let res = AiRulesExporter::supersede(&vault, payload)?;
+                Ok(serde_json::to_value(res)?)
             }
             _ => anyhow::bail!("Not found: {} {}", method, path),
         }

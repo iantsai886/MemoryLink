@@ -38,6 +38,10 @@ pub struct NoteFrontmatter {
     pub made_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relations: Vec<TypedRelation>,
 }
@@ -81,6 +85,8 @@ impl Note {
                 updated_at: now,
                 made_by: None,
                 source: None,
+                supersedes: None,
+                superseded_by: None,
                 relations: Vec::new(),
             },
             body,

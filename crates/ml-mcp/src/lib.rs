@@ -1,6 +1,9 @@
 use ml_core::{HandoffMailbox, SendHandoffRequest, Vault};
 use ml_graph::{BrainGardener, KnowledgeGraph};
-use ml_ingest::{CloseLoopEngine, CloseLoopRequest, IngestRequest, SmartOrganizer};
+use ml_ingest::{
+    AiRulesExporter, CloseLoopEngine, CloseLoopRequest, IngestRequest, SmartOrganizer,
+    SupersedeRequest,
+};
 use ml_search::SearchEngine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -305,6 +308,19 @@ SAFETY: Never store API keys, passwords, or tokens (SecretGuard blocks them). Tr
                 let report = BrainGardener::heal(&vault)?;
                 Ok(serde_json::to_value(report)?)
             }
+            "supersede_note" => {
+                let req: SupersedeRequest = serde_json::from_value(args)?;
+                let res = AiRulesExporter::supersede(&vault, req)?;
+                Ok(serde_json::to_value(res)?)
+            }
+            "export_ai_rules" => {
+                let format = args
+                    .get("format")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("claude");
+                let res = AiRulesExporter::export(&vault, format)?;
+                Ok(serde_json::to_value(res)?)
+            }
             unknown => anyhow::bail!("Unknown tool: {}", unknown),
         }
     }
@@ -467,6 +483,30 @@ SAFETY: Never store API keys, passwords, or tokens (SecretGuard blocks them). Tr
                 "name": "heal_brain",
                 "description": "Brain Gardener: scan the entire vault, automatically inject missing Obsidian [[wikilinks]] and ## Related sections across orphan notes, and record 1-click Undo snapshots.",
                 "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "supersede_note",
+                "description": "Temporal Superseding: replace an outdated decision or fact with a new note and mark the old note status=superseded (preserving history while preventing AI memory rot).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "old_rel_path": { "type": "string" },
+                        "new_title": { "type": "string" },
+                        "new_body": { "type": "string" },
+                        "actor": { "type": "string" }
+                    },
+                    "required": ["old_rel_path", "new_title", "new_body", "actor"]
+                }
+            },
+            {
+                "name": "export_ai_rules",
+                "description": "Compile this vault's top hub notes, agents, and skills into a portable CLAUDE.md, .cursorrules, GEMINI.md, or AGENTS.md file.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "format": { "type": "string", "enum": ["claude", "cursor", "gemini", "agents"], "default": "claude" }
+                    }
+                }
             }
         ])
     }

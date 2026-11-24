@@ -58,6 +58,8 @@ export interface GraphNode {
   title: string;
   rel_path: string;
   module: string;
+  status: string;
+  hub_score: number;
   tags: string[];
   outgoing_links: string[];
   incoming_links: string[];
@@ -216,4 +218,18 @@ export const api = {
       "/api/import-chats",
       { method: "POST", body: JSON.stringify({ raw_json, max_conversations }) }
     ),
+  exportRules: (format: "claude" | "cursor" | "gemini" | "agents") =>
+    request<{ format: string; filename: string; notes_included: number; content: string }>(
+      `/api/export-rules?format=${format}`
+    ),
+  supersedeNote: (payload: {
+    old_rel_path: string;
+    new_title: string;
+    new_body: string;
+    actor: string;
+  }) =>
+    request<{ old_rel_path: string; new_rel_path: string; message: string }>("/api/supersede", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 };

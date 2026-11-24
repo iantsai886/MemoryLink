@@ -156,6 +156,8 @@ pub struct GraphNode {
     pub title: String,
     pub rel_path: String,
     pub module: String,
+    pub status: String,
+    pub hub_score: f64,
     pub tags: Vec<String>,
     pub outgoing_links: Vec<String>,
     pub incoming_links: Vec<String>,
@@ -229,6 +231,44 @@ impl KnowledgeGraph {
             outgoing_map.insert(n.frontmatter.id.clone(), wikilinks);
         }
 
+        // Compute lightweight PageRank hub scores (12 iterations, damping = 0.85)
+        let n_count = notes.len().max(1);
+        let mut adj_out: HashMap<&str, Vec<&str>> = HashMap::new();
+        for e in &edges {
+            adj_out.entry(e.from.as_str()).or_default().push(e.to.as_str());
+        }
+        let mut ranks: HashMap<&str, f64> = notes
+            .iter()
+            .map(|n| (n.frontmatter.id.as_str(), 1.0 / n_count as f64))
+            .collect();
+        let damping = 0.85;
+        for _ in 0..12 {
+            let mut next: HashMap<&str, f64> = notes
+                .iter()
+                .map(|n| (n.frontmatter.id.as_str(), (1.0 - damping) / n_count as f64))
+                .collect();
+            for n in notes {
+                let id = n.frontmatter.id.as_str();
+                let r = *ranks.get(id).unwrap_or(&0.0);
+                if let Some(outs) = adj_out.get(id) {
+                    if !outs.is_empty() {
+                        let share = damping * r / outs.len() as f64;
+                        for target in outs {
+                            if let Some(slot) = next.get_mut(target) {
+                                *slot += share;
+                            }
+                        }
+                    }
+                }
+            }
+            ranks = next;
+        }
+        let max_rank = ranks
+            .values()
+            .cloned()
+            .fold(0.0_f64, f64::max)
+            .max(0.0001);
+
         let nodes = notes
             .iter()
             .map(|n| {
@@ -240,11 +280,15 @@ impl KnowledgeGraph {
                     .get(&n.frontmatter.id)
                     .cloned()
                     .unwrap_or_default();
+                let raw_rank = *ranks.get(n.frontmatter.id.as_str()).unwrap_or(&0.0);
+                let hub_score = ((raw_rank / max_rank) * 100.0).round();
                 GraphNode {
                     id: n.frontmatter.id.clone(),
                     title: n.frontmatter.title.clone(),
                     rel_path: n.rel_path.clone(),
                     module: n.frontmatter.module.clone(),
+                    status: n.frontmatter.status.clone(),
+                    hub_score,
                     tags: n.frontmatter.tags.clone(),
                     outgoing_links: out,
                     incoming_links: inc,
