@@ -3,8 +3,13 @@ name = "ml-search"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["local-onnx"]
+local-onnx = ["dep:fastembed"]
+
 [dependencies]
 anyhow.workspace = true
+fastembed = { version = "4", optional = true }
 ml-core = { path = "../ml-core" }
 ml-graph = { path = "../ml-graph" }
 serde.workspace = true

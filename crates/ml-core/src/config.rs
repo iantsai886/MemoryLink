@@ -91,6 +91,53 @@ pub struct AiPermissionRule {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RagConfig {
+    /// Enable local ONNX vector embeddings in hybrid search (no cloud API).
+    #[serde(default = "default_rag_true")]
+    pub enabled: bool,
+    /// Local ONNX model identifier (default: "all-MiniLM-L6-v2-q").
+    #[serde(default = "default_rag_model")]
+    pub model: String,
+    /// Enable wiki-layer prior (00 MAP / 00 INDEX or native MOC notes).
+    #[serde(default = "default_rag_true")]
+    pub use_wiki_prior: bool,
+    /// Maximum characters per Markdown chunk.
+    #[serde(default = "default_max_chunk_chars")]
+    pub max_chunk_chars: usize,
+    /// Overlap characters between adjacent chunks of oversized sections.
+    #[serde(default = "default_overlap_chars")]
+    pub overlap_chars: usize,
+}
+
+fn default_rag_true() -> bool {
+    true
+}
+
+fn default_rag_model() -> String {
+    "all-MiniLM-L6-v2-q".to_string()
+}
+
+fn default_max_chunk_chars() -> usize {
+    1000
+}
+
+fn default_overlap_chars() -> usize {
+    120
+}
+
+impl Default for RagConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            model: default_rag_model(),
+            use_wiki_prior: true,
+            max_chunk_chars: default_max_chunk_chars(),
+            overlap_chars: default_overlap_chars(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaultConfig {
     pub vault_name: String,
     pub scope: VaultScope,
@@ -101,6 +148,8 @@ pub struct VaultConfig {
     pub secret_guard: bool,
     #[serde(default)]
     pub llm: LlmConfig,
+    #[serde(default)]
+    pub rag: RagConfig,
     #[serde(default)]
     pub ai_permissions: Vec<AiPermissionRule>,
     pub modules: Vec<ModuleDefinition>,
@@ -117,6 +166,7 @@ impl VaultConfig {
             auto_link: true,
             secret_guard: true,
             llm: LlmConfig::default(),
+            rag: RagConfig::default(),
             ai_permissions: Self::default_ai_permissions(),
             modules: Self::builtin_modules(),
         }

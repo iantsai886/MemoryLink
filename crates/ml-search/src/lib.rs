@@ -1,4 +1,5 @@
 pub mod chunker;
+pub mod embed;
 
 use ml_core::Note;
 use ml_graph::KnowledgeGraph;
