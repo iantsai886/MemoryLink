@@ -190,3 +190,70 @@ fn full_memorylink_e2e_workflow() -> anyhow::Result<()> {
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+#[test]
+fn privacy_gate_excludes_secret_and_wiki_raw_notes_from_mcp_citations() -> anyhow::Result<()> {
+    let tmp = std::env::temp_dir().join(format!("memorylink_privacy_mcp_{}", uuid::Uuid::new_v4()));
+    let _vault = Vault::init(&tmp, "Privacy Test", VaultScope::Personal, AutonomyMode::Autopilot)?;
+
+    // 1. Clean note in 03_Knowledges/
+    std::fs::write(
+        tmp.join("03_Knowledges").join("Allowed Note.md"),
+        "# Allowed\nzephyr_privacy_probe public architectural summary.",
+    )?;
+    // 2. On-disk note containing a credential (must be filtered by SecretGuard)
+    std::fs::write(
+        tmp.join("03_Knowledges").join("Leaked Token.md"),
+        "# Leaked\nzephyr_privacy_probe token is sk-proj-abcdefghijklmnopqrstuvwxyz123456.",
+    )?;
+    // 3. Raw inbox note in 00_Wiki_Raw/ (must be excluded from search & citations)
+    std::fs::write(
+        tmp.join("00_Wiki_Raw").join("Unprocessed Dump.md"),
+        "# Raw Dump\nzephyr_privacy_probe raw inbox scratchpad.",
+    )?;
+
+    let server = McpServer::new(tmp.clone());
+
+    let search_res = server.handle_json(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": {
+                "name": "vault_search",
+                "arguments": { "query": "zephyr_privacy_probe", "use_embeddings": false }
+            }
+        })
+        .to_string(),
+    )?;
+    let search_text = search_res["content"][0]["text"].as_str().unwrap();
+    assert!(search_text.contains("03_Knowledges/Allowed Note.md"));
+    assert!(!search_text.contains("Leaked Token.md"));
+    assert!(!search_text.contains("Unprocessed Dump.md"));
+    assert!(!search_text.contains("sk-proj-"));
+
+    let ctx_res = server.handle_json(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "tools/call",
+            "params": {
+                "name": "context_packet",
+                "arguments": {
+                    "query": "zephyr_privacy_probe",
+                    "max_total_chars": 1200,
+                    "use_embeddings": false
+                }
+            }
+        })
+        .to_string(),
+    )?;
+    let ctx_text = ctx_res["content"][0]["text"].as_str().unwrap();
+    assert!(ctx_text.contains("03_Knowledges/Allowed Note.md"));
+    assert!(!ctx_text.contains("Leaked Token.md"));
+    assert!(!ctx_text.contains("Unprocessed Dump.md"));
+    assert!(!ctx_text.contains("sk-proj-"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}

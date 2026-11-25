@@ -415,19 +415,7 @@ impl StudioServer {
                 Ok(serde_json::to_value(report)?)
             }
             (&Method::Get, "/api/search") => {
-                let q = query_param(query, "q").unwrap_or_default();
-                let module = query_param(query, "module");
-                let use_embeddings = query_param(query, "embeddings").map(|v| v != "false" && v != "0");
-                let use_wiki_prior = query_param(query, "wiki_prior").map(|v| v != "false" && v != "0");
-                let resp = SearchEngine::search_vault(
-                    &vault,
-                    &q,
-                    module.as_deref(),
-                    20,
-                    220,
-                    use_embeddings,
-                    use_wiki_prior,
-                )?;
+                let resp = Self::execute_search(&vault, query)?;
                 Ok(serde_json::to_value(resp)?)
             }
             (&Method::Get, "/api/graph") => {
@@ -584,6 +572,25 @@ impl StudioServer {
         }
     }
 
+    pub fn execute_search(
+        vault: &Vault,
+        query: &str,
+    ) -> anyhow::Result<ml_search::SearchResponse> {
+        let q = query_param(query, "q").unwrap_or_default();
+        let module = query_param(query, "module");
+        let use_embeddings = query_param(query, "embeddings").map(|v| v != "false" && v != "0");
+        let use_wiki_prior = query_param(query, "wiki_prior").map(|v| v != "false" && v != "0");
+        SearchEngine::search_vault(
+            vault,
+            &q,
+            module.as_deref(),
+            20,
+            220,
+            use_embeddings,
+            use_wiki_prior,
+        )
+    }
+
     fn serve_static(&self, req_path: &str) -> Response<std::io::Cursor<Vec<u8>>> {
         let clean = req_path.trim_start_matches('/');
         let target_key = if clean.is_empty() { "index.html" } else { clean };
@@ -706,6 +713,44 @@ mod tests {
     fn url_decode_handles_utf8_em_dash_and_cjk() {
         let encoded = "04_Memories%2FIan%20Tsai%20%E2%80%94%20%E5%80%8B%E4%BA%BA.md";
         assert_eq!(url_decode(encoded), "04_Memories/Ian Tsai — 個人.md");
+    }
+
+    #[test]
+    fn privacy_gate_excludes_secret_and_wiki_raw_from_server_search() -> anyhow::Result<()> {
+        let tmp = std::env::temp_dir().join(format!(
+            "memorylink_privacy_srv_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let vault = Vault::init(&tmp, "Server Privacy", VaultScope::Personal, AutonomyMode::Autopilot)?;
+
+        std::fs::write(
+            tmp.join("03_Knowledges").join("Allowed Note.md"),
+            "# Allowed\nzephyrsrvprobe safe note.",
+        )?;
+        std::fs::write(
+            tmp.join("03_Knowledges").join("Leaked Token.md"),
+            "# Leaked\nzephyrsrvprobe sk-proj-abcdefghijklmnopqrstuvwxyz123456",
+        )?;
+        std::fs::write(
+            tmp.join("00_Wiki_Raw").join("Raw Dump.md"),
+            "# Raw\nzephyrsrvprobe excluded raw note.",
+        )?;
+
+        let resp = StudioServer::execute_search(&vault, "q=zephyrsrvprobe&embeddings=false")?;
+        let serialized = serde_json::to_string(&resp)?;
+        assert!(serialized.contains("03_Knowledges/Allowed Note.md"));
+        assert!(!serialized.contains("Leaked Token.md"));
+        assert!(!serialized.contains("Raw Dump.md"));
+        assert!(!serialized.contains("sk-proj-"));
+
+        let pkt = SearchEngine::packet_from_response(resp, 1000);
+        assert_eq!(pkt.citations, vec!["03_Knowledges/Allowed Note.md"]);
+        assert!(!pkt.formatted_context.contains("Leaked Token.md"));
+        assert!(!pkt.formatted_context.contains("Raw Dump.md"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        Ok(())
     }
 }
 

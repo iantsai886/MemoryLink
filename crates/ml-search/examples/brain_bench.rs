@@ -28,6 +28,7 @@ struct BenchSummary {
     answerable_total: usize,
     top1_hits: usize,
     top5_hits: usize,
+    mrr_sum: f64,
     abstention_total: usize,
     abstention_clean: usize,
 }
@@ -64,6 +65,7 @@ fn run_suite(
     cases: &[BenchCase],
     top_k: usize,
     use_wiki_prior: bool,
+    max_chunks_per_note: usize,
     embedder: Option<&OnnxEmbedder>,
     mut cache: Option<&mut VectorCache>,
 ) -> BenchSummary {
@@ -74,17 +76,20 @@ fn run_suite(
         use_embeddings: embedder.is_some(),
         use_wiki_prior,
         secret_guard: true,
+        max_chunks_per_note,
         min_vector_score: 0.35,
         ..SearchOptions::default()
     };
 
     let mut per_case_log = Vec::new();
+    let mut top5_misses = Vec::new();
+
     for case in cases {
         let resp = SearchEngine::search_hybrid(
             notes,
             &case.query,
             &opts,
-            embedder.map(|e| e as &dyn ml_search::embed::Embedder),
+            embedder.map(|e| e as &dyn Embedder),
             cache.as_deref_mut(),
         );
 
@@ -95,21 +100,23 @@ fn run_suite(
                 .iter()
                 .map(|p| p.replace('\\', "/").to_lowercase())
                 .collect();
-            let top1 = resp
-                .hits
-                .first()
-                .map(|h| expected_lower.contains(&h.rel_path.to_lowercase()))
-                .unwrap_or(false);
-            let top5 = resp
+            let rank = resp
                 .hits
                 .iter()
                 .take(5)
-                .any(|h| expected_lower.contains(&h.rel_path.to_lowercase()));
+                .position(|h| expected_lower.contains(&h.rel_path.to_lowercase()))
+                .map(|idx| idx + 1);
+
+            let top1 = rank == Some(1);
+            let top5 = rank.is_some();
             if top1 {
                 sum.top1_hits += 1;
             }
             if top5 {
                 sum.top5_hits += 1;
+            }
+            if let Some(r) = rank {
+                sum.mrr_sum += 1.0 / (r as f64);
             }
             let top_path = resp
                 .hits
@@ -117,37 +124,57 @@ fn run_suite(
                 .map(|h| h.rel_path.as_str())
                 .unwrap_or("<none>");
             per_case_log.push(format!(
-                "  {} | top1={} top5={} | got={}",
-                case.id, top1, top5, top_path
+                "  {} | rank={:?} | top1={} top5={} | got={}",
+                case.id, rank, top1, top5, top_path
             ));
+            if !top5 {
+                let top3: Vec<String> = resp
+                    .hits
+                    .iter()
+                    .take(3)
+                    .map(|h| format!("{} ({:.2})", h.rel_path, h.score))
+                    .collect();
+                top5_misses.push(format!(
+                    "  MISS {} | expected={:?} | top3={:?}",
+                    case.id, case.expected, top3
+                ));
+            }
         } else {
             sum.abstention_total += 1;
             let abstained = resp.hits.is_empty();
             if abstained {
                 sum.abstention_clean += 1;
             }
+            let top_path = resp
+                .hits
+                .first()
+                .map(|h| format!("{} ({:.2})", h.rel_path, h.score))
+                .unwrap_or_else(|| "<abstained>".to_string());
             per_case_log.push(format!(
-                "  {} (abstain) | clean={} | hits={}",
+                "  {} (abstain) | clean={} | hits={} | top1={}",
                 case.id,
                 abstained,
-                resp.hits.len()
+                resp.hits.len(),
+                top_path
             ));
         }
     }
 
+    let mrr = sum.mrr_sum / sum.answerable_total.max(1) as f64;
     let total_cases = sum.answerable_total + sum.abstention_total;
     let combined_top1 = sum.top1_hits + sum.abstention_clean;
     let combined_top5 = sum.top5_hits + sum.abstention_clean;
     println!("=== {} ===", label);
     println!(
-        "Answerable ({}): Top-1 = {}/{} ({:.1}%), Top-5 = {}/{} ({:.1}%)",
+        "Answerable ({}): Top-1 = {}/{} ({:.1}%), Top-5 = {}/{} ({:.1}%), MRR@5 = {:.4}",
         sum.answerable_total,
         sum.top1_hits,
         sum.answerable_total,
         100.0 * sum.top1_hits as f64 / sum.answerable_total.max(1) as f64,
         sum.top5_hits,
         sum.answerable_total,
-        100.0 * sum.top5_hits as f64 / sum.answerable_total.max(1) as f64
+        100.0 * sum.top5_hits as f64 / sum.answerable_total.max(1) as f64,
+        mrr
     );
     println!(
         "Abstention ({}): Clean = {}/{}",
@@ -165,6 +192,12 @@ fn run_suite(
     );
     for line in per_case_log {
         println!("{}", line);
+    }
+    if !top5_misses.is_empty() {
+        println!("Top-5 Misses ({}):", top5_misses.len());
+        for m in top5_misses {
+            println!("{}", m);
+        }
     }
     println!();
     sum
@@ -196,7 +229,7 @@ fn build_native_memorylink_fixture() -> (Vec<Note>, Vec<BenchCase>) {
             "skills".into(),
             MemoryType::Procedural,
             VaultScope::Personal,
-            "# Recovery\nRun `memorylink undo` or call MCP `undo_last` to restore the prior snapshot."
+            "# Recovery\nRun `memorylink undo` or call MCP `undo_last` to restore accidental edits via snapshot."
                 .into(),
         ),
         Note::new(
@@ -205,7 +238,7 @@ fn build_native_memorylink_fixture() -> (Vec<Note>, Vec<BenchCase>) {
             "knowledges".into(),
             MemoryType::Semantic,
             VaultScope::Personal,
-            "# Credential Protection\nBlocks API keys, GitHub tokens, AWS keys, and private key blocks before disk write."
+            "# Credential Protection\nCredential scanning and PII redaction rules block API keys, GitHub tokens, AWS keys, and private key blocks."
                 .into(),
         ),
         Note::new(
@@ -214,7 +247,7 @@ fn build_native_memorylink_fixture() -> (Vec<Note>, Vec<BenchCase>) {
             "knowledges".into(),
             MemoryType::Semantic,
             VaultScope::Personal,
-            "# Architecture\nCombines heading-aware chunking, local ONNX AllMiniLML6V2Q vectors, BM25, and backlinks."
+            "# Architecture\nCombines heading-aware chunking, local ONNX AllMiniLML6V2Q vector cache, BM25, and backlinks."
                 .into(),
         ),
         Note::new(
@@ -223,7 +256,7 @@ fn build_native_memorylink_fixture() -> (Vec<Note>, Vec<BenchCase>) {
             "agents".into(),
             MemoryType::Procedural,
             VaultScope::Personal,
-            "# Mailbox\nWrite structured tasks into 04_Memories/Handoffs/ with goal, current state, and next steps."
+            "# Mailbox\nWrite structured handoffs between Claude and Gemini into 04_Memories/Handoffs/ with goal, current state, and next steps."
                 .into(),
         ),
         Note::new(
@@ -232,10 +265,9 @@ fn build_native_memorylink_fixture() -> (Vec<Note>, Vec<BenchCase>) {
             "knowledges".into(),
             MemoryType::Semantic,
             VaultScope::Personal,
-            "# Governance\nAutopilot writes directly with snapshots; Inbox stages drafts; Strict requires confirm=true."
+            "# Governance\nAutopilot writes directly with snapshots; Inbox stages drafts; Strict compliance governance requires confirm=true."
                 .into(),
         ),
-        // Distractors sharing partial vocabulary
         Note::new(
             "04_Memories/Weekly Sync.md".into(),
             "Weekly Sync".into(),
@@ -337,26 +369,32 @@ fn main() -> anyhow::Result<()> {
 
     if run_native || (vault_path.is_none() && fixture_path.is_none()) {
         let (notes, cases) = build_native_memorylink_fixture();
-        println!("--- Native MemoryLink Vault Benchmark ({} notes, {} cases) ---\n", notes.len(), cases.len());
-        run_suite("Native: Search-Only (BM25 + Graph)", &notes, &cases, 5, false, None, None);
-        run_suite("Native: Wiki-Layer + Search (BM25 + Graph + MOC)", &notes, &cases, 5, true, None, None);
+        println!(
+            "--- Native MemoryLink Vault Benchmark ({} notes, {} cases) ---\n",
+            notes.len(),
+            cases.len()
+        );
+        run_suite("Native: BM25 + Graph", &notes, &cases, 5, false, 24, None, None);
+        run_suite("Native: BM25 + Graph + Wiki (MOC)", &notes, &cases, 5, true, 24, None, None);
         if let Some(ref emb) = embedder {
             let mut cache = VectorCache::new(emb.model_id(), emb.dimension());
             run_suite(
-                "Native: Hybrid Search-Only (BM25 + ONNX + Graph)",
+                "Native: BM25 + Graph + ONNX",
                 &notes,
                 &cases,
                 5,
                 false,
+                24,
                 Some(emb),
                 Some(&mut cache),
             );
             run_suite(
-                "Native: Hybrid + Wiki-Layer (BM25 + ONNX + Graph + MOC)",
+                "Native: BM25 + Graph + ONNX + Wiki (MOC)",
                 &notes,
                 &cases,
                 5,
                 true,
+                24,
                 Some(emb),
                 Some(&mut cache),
             );
@@ -375,24 +413,110 @@ fn main() -> anyhow::Result<()> {
             notes.len(),
             fixture.cases.len()
         );
+
+        let brain_max_chunks = 4usize;
+
+        // Mode 1: BM25 + Graph
         run_suite(
-            "Brain: Search-Only (BM25 + Graph)",
+            "Brain: 1) BM25 + Graph",
             &notes,
             &fixture.cases,
             fixture.top_k,
             false,
+            brain_max_chunks,
             None,
             None,
         );
+
+        // Mode 2: BM25 + Graph + Wiki (MAP/INDEX)
         run_suite(
-            "Brain: Wiki-Layer + Search (BM25 + Graph + MAP/INDEX)",
+            "Brain: 2) BM25 + Graph + Wiki (MAP/INDEX)",
             &notes,
             &fixture.cases,
             fixture.top_k,
             true,
+            brain_max_chunks,
             None,
             None,
         );
+
+        // Modes 3 & 4: ONNX Hybrid (stored in %TEMP%, never written to Brain!)
+        if let Some(ref emb) = embedder {
+            let cache_path = std::env::temp_dir().join("memorylink_brain_bench_cache_c4.json");
+            let mut cache = VectorCache::load(&cache_path)
+                .unwrap_or_else(|| VectorCache::new(emb.model_id(), emb.dimension()));
+
+            let chunk_cfg = ml_search::chunker::ChunkConfig {
+                max_chunks_per_note: brain_max_chunks,
+                ..ml_search::chunker::ChunkConfig::default()
+            };
+            let chunks = ml_search::chunker::chunk_notes(&notes, &chunk_cfg);
+            let missing: Vec<_> = chunks
+                .iter()
+                .filter(|c| {
+                    cache
+                        .entries
+                        .get(&c.chunk_id)
+                        .map(|e| e.content_hash != c.content_hash || e.vector.len() != emb.dimension())
+                        .unwrap_or(true)
+                })
+                .collect();
+
+            eprintln!(
+                "[brain_bench] ONNX chunks={} (cached={}, to_embed={})...",
+                chunks.len(),
+                chunks.len() - missing.len(),
+                missing.len()
+            );
+
+            let t0 = std::time::Instant::now();
+            let mut done = 0usize;
+            for batch in missing.chunks(256) {
+                let texts: Vec<String> = batch.iter().map(|c| c.text.clone()).collect();
+                let vecs = emb.embed_batch(&texts)?;
+                for (ch, v) in batch.iter().zip(vecs.into_iter()) {
+                    cache.entries.insert(
+                        ch.chunk_id.clone(),
+                        ml_search::embed::CachedChunkVector {
+                            rel_path: ch.rel_path.clone(),
+                            content_hash: ch.content_hash.clone(),
+                            vector: v,
+                        },
+                    );
+                }
+                done += batch.len();
+                if done % 1024 == 0 || done == missing.len() {
+                    let _ = cache.save(&cache_path);
+                    eprintln!(
+                        "[brain_bench] embedded {}/{} ({:.1}s)",
+                        done,
+                        missing.len(),
+                        t0.elapsed().as_secs_f64()
+                    );
+                }
+            }
+
+            run_suite(
+                "Brain: 3) BM25 + Graph + ONNX",
+                &notes,
+                &fixture.cases,
+                fixture.top_k,
+                false,
+                brain_max_chunks,
+                Some(emb),
+                Some(&mut cache),
+            );
+            run_suite(
+                "Brain: 4) BM25 + Graph + ONNX + Wiki (All Three)",
+                &notes,
+                &fixture.cases,
+                fixture.top_k,
+                true,
+                brain_max_chunks,
+                Some(emb),
+                Some(&mut cache),
+            );
+        }
     }
 
     Ok(())
