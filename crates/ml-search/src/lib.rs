@@ -1,5 +1,6 @@
 pub mod chunker;
 pub mod embed;
+pub mod wiki;
 
 use chunker::{chunk_note, ChunkConfig, NoteChunk};
 use embed::{cosine_similarity, Embedder, VectorCache};
@@ -151,7 +152,12 @@ impl SearchEngine {
         embedder: Option<&dyn Embedder>,
         mut cache: Option<&mut VectorCache>,
     ) -> SearchResponse {
-        Self::search_hybrid_with_priors(notes, query, options, embedder, cache.as_deref_mut(), None)
+        let wiki_priors = if options.use_wiki_prior {
+            wiki::compute_wiki_priors(notes, query).map(|w| (w.boosts, w.kind))
+        } else {
+            None
+        };
+        Self::search_hybrid_with_priors(notes, query, options, embedder, cache.as_deref_mut(), wiki_priors)
     }
 
     /// Internal entry point allowing S4 wiki-layer priors to be injected cleanly.

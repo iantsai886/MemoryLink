@@ -417,9 +417,18 @@ impl StudioServer {
             (&Method::Get, "/api/search") => {
                 let q = query_param(query, "q").unwrap_or_default();
                 let module = query_param(query, "module");
-                let notes = vault.list_notes()?;
-                let hits = SearchEngine::search(&notes, &q, module.as_deref(), 20, 220);
-                Ok(json!({ "query": q, "hits": hits }))
+                let use_embeddings = query_param(query, "embeddings").map(|v| v != "false" && v != "0");
+                let use_wiki_prior = query_param(query, "wiki_prior").map(|v| v != "false" && v != "0");
+                let resp = SearchEngine::search_vault(
+                    &vault,
+                    &q,
+                    module.as_deref(),
+                    20,
+                    220,
+                    use_embeddings,
+                    use_wiki_prior,
+                )?;
+                Ok(serde_json::to_value(resp)?)
             }
             (&Method::Get, "/api/graph") => {
                 let notes = vault.list_notes()?;

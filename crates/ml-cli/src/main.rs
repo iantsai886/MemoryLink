@@ -94,7 +94,7 @@ enum Commands {
         #[arg(long)]
         confirm: bool,
     },
-    /// Search across your Second Brain using BM25 + graph authority ranking
+    /// Search across your Second Brain using local hybrid RAG (BM25 + ONNX vectors + graph + wiki prior)
     Search {
         query: String,
         #[arg(long, default_value = ".")]
@@ -103,6 +103,15 @@ enum Commands {
         module: Option<String>,
         #[arg(long, default_value_t = 8)]
         limit: usize,
+        /// Disable local ONNX vector embeddings (fall back to BM25 + graph)
+        #[arg(long)]
+        no_embeddings: bool,
+        /// Disable wiki-layer prior (00 MAP / 00 INDEX or native MOC notes)
+        #[arg(long)]
+        no_wiki_prior: bool,
+        /// Print human-readable cited excerpts instead of JSON
+        #[arg(long)]
+        cited: bool,
     },
     /// Export the Knowledge Graph (JSON or Mermaid diagram)
     Graph {
@@ -296,11 +305,29 @@ fn main() -> anyhow::Result<()> {
             vault,
             module,
             limit,
+            no_embeddings,
+            no_wiki_prior,
+            cited,
         } => {
             let v = Vault::open(&vault)?;
-            let notes = v.list_notes()?;
-            let hits = SearchEngine::search(&notes, &query, module.as_deref(), limit, 200);
-            println!("{}", serde_json::to_string_pretty(&hits)?);
+            let resp = SearchEngine::search_vault(
+                &v,
+                &query,
+                module.as_deref(),
+                limit,
+                200,
+                if no_embeddings { Some(false) } else { None },
+                if no_wiki_prior { Some(false) } else { None },
+            )?;
+            if cited {
+                if resp.hits.is_empty() {
+                    println!("No matching notes found.");
+                } else {
+                    println!("{}", ml_search::format_cited_context(&resp.hits));
+                }
+            } else {
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
         }
         Commands::Graph { vault, mermaid } => {
             let v = Vault::open(&vault)?;

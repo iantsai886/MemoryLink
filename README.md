@@ -21,7 +21,7 @@ WIKI RAW ──────────► [ MemoryLink Core (Rust) ] ───�
 
 - `crates/ml-core` — Vault manager, modular configuration (`Autopilot` / `Inbox` / `Strict`), Markdown+YAML frontmatter parser, `SecretGuard`, and 1-click `SnapshotManager`.
 - `crates/ml-graph` — Obsidian `[[wikilink]]` parser, safe `AutoLinker` (injects `[[links]]` + `## Related`), `KnowledgeGraph`, `VaultHealthReport`, and Mermaid exporter.
-- `crates/ml-search` — Zero-config local BM25 + graph-authority search engine and token-budgeted `ContextPacket` builder.
+- `crates/ml-search` — Local hybrid RAG engine: heading-aware Markdown chunker, local ONNX embeddings (`all-MiniLM-L6-v2-q`) with disk cache, BM25 + vector + graph RRF fusion, optional wiki-layer prior, and cited `ContextPacket` builder.
 - `crates/ml-ingest` — `SmartOrganizer`, pluggable `LlmEnricher` (OpenAI / Ollama / Gemini / Claude compatible with offline fallback), and real-time `WikiRawWatcher` (`notify`).
 - `crates/ml-mcp` — Universal Model Context Protocol (JSON-RPC 2.0 over stdio) server (10 tools including Cross-AI Handoffs).
 - `crates/ml-server` — Local HTTP REST API & static asset server powering MemoryLink Studio.
@@ -55,4 +55,18 @@ cd apps/studio && cargo tauri dev
 
 # Start the Universal MCP Server for Claude / Gemini / Antigravity / Cursor / Hermes
 cargo run -p ml-cli -- mcp --vault ./demo-vault
+
+# Search with local hybrid RAG and vault-relative citations
+cargo run -p ml-cli -- search "release workflow" --vault ./demo-vault --cited
 ```
+
+## Local Hybrid RAG
+
+MemoryLink runs **100% local hybrid RAG** with zero cloud embedding APIs:
+
+- **Chunking:** Notes are split by Markdown headings (`#`–`######`) with code-fence safety, configurable size caps, and `SecretGuard` filtering.
+- **Local ONNX Embeddings:** Uses `all-MiniLM-L6-v2-q` (384-dim quantized int8) via ONNX Runtime, cached locally under `<vault>/.memorylink/models/` and `<vault>/.memorylink/embeddings/index.json`.
+- **Hybrid Fusion:** Blends chunk-level BM25, vector cosine similarity (RRF), backlink/PageRank graph authority, and an optional wiki-layer prior (`00_MemoryLink_Home.md` / MOC notes, or `00 MAP.md` / `00 INDEX.md` when present). Turning embeddings off (`--no-embeddings` or `[rag] enabled = false`) cleanly falls back to BM25 + graph.
+- **Reliable Citations:** Every `vault_search` hit, `context_packet` excerpt, and `--cited` CLI result includes its vault-relative path (e.g. `[02_Skills/Release Workflow.md#Verification]`).
+
+See [docs/RAG.md](docs/RAG.md) for full configuration, model options, and architecture details.

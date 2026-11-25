@@ -63,18 +63,44 @@ fn full_memorylink_e2e_workflow() -> anyhow::Result<()> {
     assert!(playbook.body.contains("[[Rust Core]]"));
     assert!(playbook.body.contains("## Related"));
 
-    // 4. Context Packet retrieval
+    // 4. Context Packet & Vault Search retrieval with path citations and wiki-layer metadata
     let ctx_req = json!({
         "jsonrpc": "2.0",
         "id": 5,
         "method": "tools/call",
         "params": {
             "name": "context_packet",
-            "arguments": { "query": "deploy Rust Core", "max_total_chars": 800 }
+            "arguments": {
+                "query": "deploy Rust Core",
+                "max_total_chars": 800,
+                "use_embeddings": false
+            }
         }
     });
     let ctx_res = server.handle_json(&ctx_req.to_string())?;
-    assert!(ctx_res["content"][0]["text"].as_str().unwrap().contains("Deployment Playbook"));
+    let ctx_text = ctx_res["content"][0]["text"].as_str().unwrap();
+    assert!(ctx_text.contains("Deployment Playbook"));
+    assert!(ctx_text.contains("02_Skills/Deployment Playbook.md"));
+    assert!(ctx_text.contains("\"citations\""));
+    assert!(ctx_text.contains("\"formatted_context\""));
+    assert!(ctx_text.contains("\"wiki_layer_present\": true"));
+
+    let search_req = json!({
+        "jsonrpc": "2.0",
+        "id": 50,
+        "method": "tools/call",
+        "params": {
+            "name": "vault_search",
+            "arguments": {
+                "query": "deploy Rust Core",
+                "use_embeddings": false
+            }
+        }
+    });
+    let search_res = server.handle_json(&search_req.to_string())?;
+    let search_text = search_res["content"][0]["text"].as_str().unwrap();
+    assert!(search_text.contains("[02_Skills/Deployment Playbook.md]"));
+    assert!(search_text.contains("\"retrieval_mode\": \"bm25_graph\""));
 
     // 5. SecretGuard blocks credential leak
     let secret_req = json!({
