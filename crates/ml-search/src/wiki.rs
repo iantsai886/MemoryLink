@@ -7,8 +7,14 @@ use std::path::Path;
 pub struct WikiPriorResult {
     /// Map of vault-relative `rel_path` -> additive prior boost score.
     pub boosts: HashMap<String, f64>,
+    /// Map of vault-relative `rel_path` -> tokens from the matching curated wiki/index row(s).
+    pub row_tokens: HashMap<String, HashSet<String>>,
     /// Detected wiki convention: "addendum_a" or "native_moc".
     pub kind: String,
+}
+
+pub fn is_routing_index_note(rel_path: &str) -> bool {
+    is_addendum_a_map(rel_path) || is_addendum_a_index(rel_path)
 }
 
 const STOPWORDS: &[&str] = &[
@@ -195,6 +201,7 @@ pub fn compute_wiki_priors(notes: &[Note], query: &str) -> Option<WikiPriorResul
     if q_tokens.is_empty() {
         return Some(WikiPriorResult {
             boosts: HashMap::new(),
+            row_tokens: HashMap::new(),
             kind,
         });
     }
@@ -218,6 +225,7 @@ pub fn compute_wiki_priors(notes: &[Note], query: &str) -> Option<WikiPriorResul
     }
 
     let mut boosts: HashMap<String, f64> = HashMap::new();
+    let mut row_tokens: HashMap<String, HashSet<String>> = HashMap::new();
 
     if has_addendum_a {
         // Stage 1: Parse 00 MAP.md for folder priors and direct entry-note boosts
@@ -245,6 +253,10 @@ pub fn compute_wiki_priors(notes: &[Note], query: &str) -> Option<WikiPriorResul
                                 .and_modify(|v| *v = v.max(s * 0.35))
                                 .or_insert(s * 0.35);
                         } else if !is_addendum_a_map(&target_path) {
+                            row_tokens
+                                .entry(target_path.clone())
+                                .or_default()
+                                .extend(line_toks.iter().cloned());
                             boosts
                                 .entry(target_path)
                                 .and_modify(|v| *v = v.max(s * 1.15))
@@ -288,6 +300,10 @@ pub fn compute_wiki_priors(notes: &[Note], query: &str) -> Option<WikiPriorResul
                     let s = score_overlap(&q_tokens, &line_toks, &label_toks);
                     if s > 0.0 {
                         let total = (s + folder_bonus).min(6.5);
+                        row_tokens
+                            .entry(target_path.clone())
+                            .or_default()
+                            .extend(line_toks.iter().cloned());
                         boosts
                             .entry(target_path)
                             .and_modify(|v| *v = v.max(total))
@@ -324,6 +340,10 @@ pub fn compute_wiki_priors(notes: &[Note], query: &str) -> Option<WikiPriorResul
                     let label_toks = content_tokens(&label);
                     let s = score_overlap(&q_tokens, &line_toks, &label_toks);
                     if s > 0.0 {
+                        row_tokens
+                            .entry(target_path.clone())
+                            .or_default()
+                            .extend(line_toks.iter().cloned());
                         boosts
                             .entry(target_path)
                             .and_modify(|v| *v = v.max(s))
@@ -334,7 +354,11 @@ pub fn compute_wiki_priors(notes: &[Note], query: &str) -> Option<WikiPriorResul
         }
     }
 
-    Some(WikiPriorResult { boosts, kind })
+    Some(WikiPriorResult {
+        boosts,
+        row_tokens,
+        kind,
+    })
 }
 
 #[cfg(test)]

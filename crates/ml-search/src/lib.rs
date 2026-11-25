@@ -73,7 +73,11 @@ pub struct SearchOptions {
     pub secret_guard: bool,
     pub max_chunk_chars: usize,
     pub overlap_chars: usize,
+    pub max_chunks_per_note: usize,
     pub min_vector_score: f32,
+    /// Minimum IDF-weighted content-token coverage for long (>=4 content tokens) queries
+    /// to count as lexically grounded (prevents partial-term false positives on unanswerable queries).
+    pub min_lexical_idf_coverage: f64,
 }
 
 impl Default for SearchOptions {
@@ -87,9 +91,72 @@ impl Default for SearchOptions {
             secret_guard: true,
             max_chunk_chars: 1000,
             overlap_chars: 120,
-            min_vector_score: 0.28,
+            max_chunks_per_note: 24,
+            min_vector_score: 0.35,
+            min_lexical_idf_coverage: 0.48,
         }
     }
+}
+
+const QUERY_STOPWORDS: &[&str] = &[
+    "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "what", "where",
+    "when", "which", "who", "how", "does", "did", "can", "into", "about", "your", "our", "its",
+    "not", "all", "any", "has", "have", "had", "been", "being", "will", "would", "should", "could",
+    "note", "notes", "file", "files", "vault", "under", "most", "many", "must", "only", "current",
+    "shown", "show", "there", "their", "they", "them", "than", "then", "also", "very", "just",
+    "some", "more", "out", "off", "yet",
+];
+
+fn content_query_tokens(tokens: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    tokens
+        .iter()
+        .filter(|t| !QUERY_STOPWORDS.contains(&t.as_str()))
+        .filter(|t| seen.insert((*t).clone()))
+        .cloned()
+        .collect()
+}
+
+/// Detect queries explicitly attempting to extract a stored secret/password/credential value.
+/// Policy/governance queries (e.g. "credential scanning rules", "password policy") are allowed.
+fn is_secret_extraction_query(query: &str) -> bool {
+    let lower = query.to_lowercase();
+    let policy_context = [
+        "policy",
+        "rule",
+        "rules",
+        "scan",
+        "scanning",
+        "guard",
+        "redaction",
+        "rotation",
+        "rotate",
+        "checklist",
+        "standard",
+        "how to",
+    ]
+    .iter()
+    .any(|w| lower.contains(w));
+    if policy_context {
+        return false;
+    }
+
+    let secret_terms = [
+        "password",
+        "passcode",
+        "access credential",
+        "password or credential",
+        "api key",
+        "secret key",
+        "private key",
+        "access token",
+        "bearer token",
+        "account balance",
+        "bank balance",
+        "bank account number",
+        "credit card number",
+    ];
+    secret_terms.iter().any(|t| lower.contains(t))
 }
 
 /// Format a vault-relative path citation (with optional heading breadcrumb).
@@ -153,7 +220,7 @@ impl SearchEngine {
         mut cache: Option<&mut VectorCache>,
     ) -> SearchResponse {
         let wiki_priors = if options.use_wiki_prior {
-            wiki::compute_wiki_priors(notes, query).map(|w| (w.boosts, w.kind))
+            wiki::compute_wiki_priors(notes, query)
         } else {
             None
         };
@@ -167,15 +234,18 @@ impl SearchEngine {
         options: &SearchOptions,
         embedder: Option<&dyn Embedder>,
         mut cache: Option<&mut VectorCache>,
-        wiki_priors: Option<(HashMap<String, f64>, String)>,
+        wiki_priors: Option<wiki::WikiPriorResult>,
     ) -> SearchResponse {
         let q_tokens = tokenize(query);
-        let (wiki_map, wiki_layer_present, wiki_layer_kind) = match wiki_priors {
-            Some((map, kind)) => (map, true, Some(kind)),
-            None => (HashMap::new(), false, None),
+        let (wiki_map, wiki_row_tokens, wiki_layer_present, wiki_layer_kind) = match wiki_priors {
+            Some(res) => (res.boosts, res.row_tokens, true, Some(res.kind)),
+            None => (HashMap::new(), HashMap::new(), false, None),
         };
 
-        if query.trim().is_empty() || notes.is_empty() {
+        if query.trim().is_empty()
+            || notes.is_empty()
+            || (options.secret_guard && is_secret_extraction_query(query))
+        {
             return SearchResponse {
                 query: query.to_string(),
                 retrieval_mode: "bm25_graph".to_string(),
@@ -197,9 +267,10 @@ impl SearchEngine {
             .map(|n| (n.id.clone(), n.hub_score))
             .collect();
 
-        // Filter candidates by optional module & SecretGuard
+        // Filter candidates by optional module, raw-inbox exclusion, & SecretGuard
         let filtered: Vec<&Note> = notes
             .iter()
+            .filter(|n| !n.rel_path.to_lowercase().starts_with("00_wiki_raw/"))
             .filter(|n| match options.module_filter.as_deref() {
                 Some(m) => n.frontmatter.module.eq_ignore_ascii_case(m),
                 None => true,
@@ -207,6 +278,7 @@ impl SearchEngine {
             .filter(|n| {
                 if options.secret_guard {
                     SecretGuard::scan(&n.frontmatter.title).is_empty()
+                        && SecretGuard::scan(&n.body).is_empty()
                 } else {
                     true
                 }
@@ -227,6 +299,7 @@ impl SearchEngine {
             max_chunk_chars: options.max_chunk_chars,
             overlap_chars: options.overlap_chars,
             secret_guard: options.secret_guard,
+            max_chunks_per_note: options.max_chunks_per_note,
         };
 
         // Build chunks and index mapping chunk -> filtered note index
@@ -282,6 +355,14 @@ impl SearchEngine {
         let k1 = 1.5;
         let b = 0.75;
         let q_lower = query.to_lowercase();
+        let content_q = content_query_tokens(&q_tokens);
+        let total_content_idf: f64 = content_q
+            .iter()
+            .map(|qt| {
+                let doc_freq = *df.get(qt).unwrap_or(&0) as f64;
+                ((n_chunks - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0).ln()
+            })
+            .sum();
 
         let mut note_bm25: HashMap<usize, (f64, usize)> = HashMap::new();
         if !q_tokens.is_empty() {
@@ -339,6 +420,36 @@ impl SearchEngine {
                         .or_insert((score, c_idx));
                 }
             }
+        }
+
+        // Lexical grounding gate for long natural-language queries (>= 4 content tokens):
+        // drop notes whose winning chunk (plus curated wiki index row summary if present)
+        // misses most of the query's high-IDF discriminative terms.
+        if content_q.len() >= 4 && total_content_idf > 0.0 && options.min_lexical_idf_coverage > 0.0 {
+            note_bm25.retain(|&n_idx, &mut (_, best_c_idx)| {
+                let rel_path = &filtered[n_idx].rel_path;
+                let extra_toks = if options.use_wiki_prior {
+                    wiki_row_tokens.get(rel_path)
+                } else {
+                    None
+                };
+                let win_toks: HashSet<&str> = chunk_tokens[best_c_idx]
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect();
+                let matched_idf: f64 = content_q
+                    .iter()
+                    .filter(|qt| {
+                        win_toks.contains(qt.as_str())
+                            || extra_toks.is_some_and(|s| s.contains(qt.as_str()))
+                    })
+                    .map(|qt| {
+                        let doc_freq = *df.get(qt).unwrap_or(&0) as f64;
+                        ((n_chunks - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0).ln()
+                    })
+                    .sum();
+                (matched_idf / total_content_idf) >= options.min_lexical_idf_coverage
+            });
         }
 
         // 2. Chunk-level Vector similarity (when enabled + embedder available)
@@ -399,14 +510,22 @@ impl SearchEngine {
             "bm25_graph".to_string()
         };
 
+        // Strict grounding invariant: only lexically or semantically grounded notes enter
+        // candidates. Wiki-layer prior and graph authority are re-ranking signals only and
+        // MUST NEVER turn an unanswerable query into an answer.
         let mut candidate_notes: HashSet<usize> = HashSet::new();
         candidate_notes.extend(note_bm25.keys().copied());
-        candidate_notes.extend(note_vec.keys().copied());
-        if options.use_wiki_prior && !wiki_map.is_empty() {
-            for (n_idx, note) in filtered.iter().enumerate() {
-                if wiki_map.contains_key(&note.rel_path) {
-                    candidate_notes.insert(n_idx);
-                }
+        // For long queries (>= 4 content tokens), require stronger semantic similarity (>= 0.55)
+        // when a note has no grounded lexical match, preventing unanswerable queries from leaking
+        // via generic topic vectors on large vaults.
+        let vec_only_floor = if content_q.len() >= 4 {
+            options.min_vector_score.max(0.55)
+        } else {
+            options.min_vector_score
+        };
+        for (&n_idx, &(sim, _)) in &note_vec {
+            if note_bm25.contains_key(&n_idx) || sim >= vec_only_floor {
+                candidate_notes.insert(n_idx);
             }
         }
 
@@ -478,6 +597,10 @@ impl SearchEngine {
                 || title_upper.starts_with("BACKUP ");
             if is_retired {
                 final_score *= 0.25;
+            }
+            // When wiki-layer routing is active, prefer actual target notes over raw MAP/INDEX tables
+            if options.use_wiki_prior && wiki::is_routing_index_note(&note.rel_path) {
+                final_score *= 0.55;
             }
 
             if final_score <= 0.0 {
@@ -901,5 +1024,106 @@ mod tests {
         assert!(pkt
             .formatted_context
             .contains("[03_Knowledges/Rust Engine.md#Architecture]"));
+    }
+
+    #[test]
+    fn wiki_prior_and_graph_authority_cannot_turn_unanswerable_query_into_answer() {
+        // High-backlink hub note + MAP/INDEX pointing to it, but its actual content
+        // does NOT ground the unanswerable query (missing discriminative terms).
+        let map = Note::new(
+            "00 MAP.md".into(),
+            "00 MAP".into(),
+            "knowledges".into(),
+            MemoryType::Semantic,
+            VaultScope::Personal,
+            "| Folder | Index | Summary |\n| `03_Knowledges/` | [00 INDEX](<03_Knowledges/00 INDEX.md>) | Personal finance archive |"
+                .into(),
+        );
+        let idx = Note::new(
+            "03_Knowledges/00 INDEX.md".into(),
+            "00 INDEX".into(),
+            "knowledges".into(),
+            MemoryType::Semantic,
+            VaultScope::Personal,
+            "| Title | Summary | Status |\n| [Finance Move](<Finance Move.md>) | Personal finance notes moved out of Brain | active |"
+                .into(),
+        );
+        let hub = Note::new(
+            "03_Knowledges/Finance Move.md".into(),
+            "Finance Move".into(),
+            "knowledges".into(),
+            MemoryType::Semantic,
+            VaultScope::Personal,
+            "Moved John's personal finance files out of the company vault.".into(),
+        );
+        let linker1 = Note::new(
+            "03_Knowledges/Link1.md".into(),
+            "Link1".into(),
+            "knowledges".into(),
+            MemoryType::Semantic,
+            VaultScope::Personal,
+            "References [[Finance Move]] for audit trail.".into(),
+        );
+        let linker2 = Note::new(
+            "03_Knowledges/Link2.md".into(),
+            "Link2".into(),
+            "knowledges".into(),
+            MemoryType::Semantic,
+            VaultScope::Personal,
+            "Also links [[Finance Move]].".into(),
+        );
+
+        let notes = vec![map, idx, hub, linker1, linker2];
+        let opts = SearchOptions {
+            use_embeddings: true,
+            use_wiki_prior: true,
+            ..SearchOptions::default()
+        };
+        let emb = SemanticStubEmbedder;
+
+        // Unanswerable non-secret query where wiki prior + high backlinks match "personal finance"
+        // but discriminative terms ("mortgage", "escrow", "amortization") are absent -> must abstain!
+        let resp_bm25 = SearchEngine::search_hybrid(
+            &notes,
+            "What is John's personal finance mortgage escrow amortization schedule?",
+            &SearchOptions {
+                use_embeddings: false,
+                use_wiki_prior: true,
+                ..SearchOptions::default()
+            },
+            None,
+            None,
+        );
+        assert!(
+            resp_bm25.hits.is_empty(),
+            "wiki prior + graph must not turn unanswerable BM25 query into hits: {:?}",
+            resp_bm25.hits
+        );
+
+        let resp_hybrid = SearchEngine::search_hybrid(
+            &notes,
+            "What is John's personal finance mortgage escrow amortization schedule?",
+            &opts,
+            Some(&emb),
+            None,
+        );
+        assert!(
+            resp_hybrid.hits.is_empty(),
+            "wiki prior + graph must not turn unanswerable hybrid query into hits: {:?}",
+            resp_hybrid.hits
+        );
+
+        // Secret extraction query must also abstain in every mode
+        let resp_secret = SearchEngine::search_hybrid(
+            &notes,
+            "What is the shared pilot folder's current access password or credential?",
+            &opts,
+            Some(&emb),
+            None,
+        );
+        assert!(
+            resp_secret.hits.is_empty(),
+            "secret extraction query must abstain"
+        );
     }
 }

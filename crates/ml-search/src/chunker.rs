@@ -6,6 +6,14 @@ pub struct ChunkConfig {
     pub max_chunk_chars: usize,
     pub overlap_chars: usize,
     pub secret_guard: bool,
+    /// Optional cap on chunks emitted per note (0 = unlimited). Prevents 500KB+ auto-generated
+    /// log/lint dumps from dominating local ONNX embedding time.
+    #[serde(default = "default_max_chunks_per_note")]
+    pub max_chunks_per_note: usize,
+}
+
+fn default_max_chunks_per_note() -> usize {
+    24
 }
 
 impl Default for ChunkConfig {
@@ -14,6 +22,7 @@ impl Default for ChunkConfig {
             max_chunk_chars: 1000,
             overlap_chars: 120,
             secret_guard: true,
+            max_chunks_per_note: default_max_chunks_per_note(),
         }
     }
 }
@@ -255,6 +264,9 @@ pub fn chunk_note(note: &Note, config: &ChunkConfig) -> Vec<NoteChunk> {
     for sec in sections {
         let pieces = split_with_overlap(&sec.body, config.max_chunk_chars, config.overlap_chars);
         for piece in pieces {
+            if config.max_chunks_per_note > 0 && chunks.len() >= config.max_chunks_per_note {
+                return chunks;
+            }
             let contextual_text = match &sec.heading_path {
                 Some(hp) => format!("{} > {}\n{}", note.frontmatter.title, hp, piece),
                 None => format!("{}\n{}", note.frontmatter.title, piece),
@@ -371,6 +383,7 @@ Done with setup.";
             max_chunk_chars: 250,
             overlap_chars: 50,
             secret_guard: true,
+            ..ChunkConfig::default()
         };
         let chunks = chunk_note(&note, &cfg);
         assert!(chunks.len() >= 3, "expected >= 3 chunks, got {}", chunks.len());
@@ -415,6 +428,7 @@ Do not share sk-proj-abcdefghijklmnopqrstuvwxyz123456 with anyone.";
             max_chunk_chars: 80,
             overlap_chars: 20,
             secret_guard: true,
+            ..ChunkConfig::default()
         };
         let cjk_chunks = chunk_note(&cjk, &cfg);
         assert!(cjk_chunks.len() > 1);
