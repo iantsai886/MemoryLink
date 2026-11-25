@@ -131,14 +131,46 @@ impl Note {
             .and_then(|s| s.to_str())
             .unwrap_or("Untitled")
             .to_string();
-        Self::new(
+
+        let mut note = Self::new(
             rel_path,
             title,
             fallback_module.to_string(),
             MemoryType::Semantic,
             VaultScope::Personal,
-            normalized,
-        )
+            normalized.clone(),
+        );
+
+        // Still extract common Obsidian YAML fields (status, tags, aliases, superseded_by) if present
+        if let Some(rest) = normalized.strip_prefix("---\n") {
+            if let Some(end_idx) = rest.find("\n---\n") {
+                let yaml_str = &rest[..end_idx];
+                note.body = rest[end_idx + 5..].trim_start_matches('\n').to_string();
+                if let Ok(val) = serde_yaml::from_str::<serde_yaml::Value>(yaml_str) {
+                    if let Some(s) = val.get("status").and_then(|v| v.as_str()) {
+                        note.frontmatter.status = s.to_string();
+                    }
+                    if let Some(sb) = val.get("superseded_by").and_then(|v| v.as_str()) {
+                        if !sb.trim().is_empty() && sb.trim() != "—" {
+                            note.frontmatter.superseded_by = Some(sb.to_string());
+                        }
+                    }
+                    if let Some(arr) = val.get("tags").and_then(|v| v.as_sequence()) {
+                        note.frontmatter.tags = arr
+                            .iter()
+                            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                            .collect();
+                    }
+                    if let Some(arr) = val.get("aliases").and_then(|v| v.as_sequence()) {
+                        note.frontmatter.aliases = arr
+                            .iter()
+                            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                            .collect();
+                    }
+                }
+            }
+        }
+        note
     }
 }
 

@@ -460,11 +460,24 @@ impl SearchEngine {
                 // Scale RRF into human-readable score range, add bounded graph + wiki prior
                 (r_bm25 + r_vec) * 100.0 + graph_bonus * 0.25 + wiki_prior * 0.85
             } else {
-                bm25_raw + graph_bonus + wiki_prior
+                // Proportional + additive wiki-layer prior so curated routing notes can lift
+                // target notes even in large (1,000+ note) vaults where BM25 scores are higher.
+                let wiki_boost = if wiki_prior > 0.0 {
+                    bm25_raw * (0.18 * wiki_prior) + wiki_prior * 1.5
+                } else {
+                    0.0
+                };
+                bm25_raw + graph_bonus + wiki_boost
             };
 
-            if note.frontmatter.status.eq_ignore_ascii_case("superseded") {
-                final_score *= 0.35;
+            let title_upper = note.frontmatter.title.to_uppercase();
+            let is_retired = note.frontmatter.status.eq_ignore_ascii_case("superseded")
+                || note.frontmatter.status.eq_ignore_ascii_case("archived")
+                || note.frontmatter.superseded_by.is_some()
+                || title_upper.starts_with("SUPERSEDED")
+                || title_upper.starts_with("BACKUP ");
+            if is_retired {
+                final_score *= 0.25;
             }
 
             if final_score <= 0.0 {
