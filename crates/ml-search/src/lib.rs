@@ -1,3 +1,5 @@
+pub mod chunker;
+
 use ml_core::Note;
 use ml_graph::KnowledgeGraph;
 use serde::{Deserialize, Serialize};
