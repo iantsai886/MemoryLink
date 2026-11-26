@@ -829,7 +829,8 @@ impl SearchEngine {
     }
 
     /// Search an open `Vault` using its `[rag]` configuration and persistent `.memorylink/embeddings/index.json` cache.
-    /// Gracefully falls back to BM25 + graph if embeddings are disabled or the local ONNX model is unavailable.
+    /// Fails closed (returns `Err`) if embeddings are enabled and model loading, offline lookup,
+    /// or SHA-256 verification fails — callers wanting keyword-only search must explicitly disable embeddings.
     pub fn search_vault(
         vault: &Vault,
         query: &str,
@@ -864,18 +865,17 @@ impl SearchEngine {
                 .model_path
                 .as_deref()
                 .map(std::path::Path::new);
-            if let Ok(embedder) = embed::OnnxEmbedder::try_new_with_options(
+            let embedder = embed::OnnxEmbedder::try_new_with_options(
                 &vault.config.rag.model,
                 model_dir,
                 local_override,
                 vault.config.rag.offline,
-            ) {
-                let mut cache = VectorCache::load(&cache_file)
-                    .unwrap_or_else(|| VectorCache::new(embedder.model_id(), embedder.dimension()));
-                let resp = Self::search_hybrid(&notes, query, &opts, Some(&embedder), Some(&mut cache));
-                let _ = cache.save(&cache_file);
-                return Ok(resp);
-            }
+            )?;
+            let mut cache = VectorCache::load(&cache_file)
+                .unwrap_or_else(|| VectorCache::new(embedder.model_id(), embedder.dimension()));
+            let resp = Self::search_hybrid(&notes, query, &opts, Some(&embedder), Some(&mut cache));
+            cache.save(&cache_file)?;
+            return Ok(resp);
         }
 
         Ok(Self::search_hybrid(&notes, query, &opts, None, None))

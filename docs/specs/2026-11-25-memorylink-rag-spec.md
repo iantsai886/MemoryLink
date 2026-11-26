@@ -43,14 +43,14 @@ When this work is complete, **MemoryLink** (`crates/ml-search`, wired into `ml-c
    - Sections exceeding `max_chunk_chars` (default `1000` chars) are split on paragraph/line boundaries with `overlap_chars` (default `120` chars) overlap.
    - Chunks matching `SecretGuard::scan` are excluded from indexing and retrieval.
 
-2. **Local ONNX Embeddings, Pinned Revision, SHA-256 & Offline Mode (`S2`):**
+2. **Local ONNX Embeddings, Pinned Revision, All-5-File SHA-256 & Fail-Closed Offline Mode (`S2`):**
    - Implemented behind a clean `Embedder` trait in `crates/ml-search`.
-   - Production implementation `OnnxEmbedder` runs local ONNX inference (`Xenova/all-MiniLM-L6-v2` quantized int8, 384-dim, cosine-normalized) pinned to immutable revision **`751bff37182d3f1213fa05d7196b954e230abad9`**.
-   - On every load, SHA-256 is verified for `onnx/model_quantized.onnx` (`afdb6f1a0e45b715d0bb9b11772f032c399babd23bfc31fed1c170afc848bdb1`) and `tokenizer.json` (`da0e79933b9ed51798a3ae27893d3c5fa4a201126cef75586296df9b4d2c62a0`) before initializing ONNX Runtime.
+   - Production implementation `OnnxEmbedder` runs local ONNX inference (`Xenova/all-MiniLM-L6-v2` quantized int8, 384-dim, cosine-normalized) pinned to immutable revision **`751bff37182d3f1213fa05d7196b954e230abad9`**. Unpinned non-default model names fail closed.
+   - On every load and download, SHA-256 is verified for all 5 snapshot files (`onnx/model_quantized.onnx`, `tokenizer.json`, `config.json`, `special_tokens_map.json`, `tokenizer_config.json`) before initializing ONNX Runtime.
    - Supports air-gapped offline loading via `model_path` (local snapshot directory, zero network download) and `offline: bool` in `RagConfig`.
+   - **Fail-closed error surfacing:** `SearchEngine::search_vault` propagates SHA-256 tamper, unpinned-model, and offline missing-model errors directly (`Err`) instead of silently falling back to BM25. Keyword + graph mode is selected explicitly via `use_embeddings: false` / `[rag] enabled = false`.
    - Chunk embeddings are persisted to `<vault>/.memorylink/embeddings/index.json` keyed by `(model_id, rel_path#chunk_index, content_hash)` so unchanged chunks are never re-embedded.
    - `VaultConfig` gains an optional `[rag]` section (`enabled`, `model`, `model_path`, `offline`, `use_wiki_prior`, `max_chunk_chars`, `overlap_chars`) with safe defaults so existing `config.toml` files load without breaking.
-   - If embeddings are disabled or the local ONNX model is unavailable offline, search degrades gracefully to BM25 + graph (+ wiki prior) without failing.
 
 3. **Hybrid Fusion: BM25 + Vector + Graph & Abstention Guard (`S3`):**
    - Lexical signal: chunk-level BM25 (with title, tags, aliases, and heading boosts), aggregated to note level by best-scoring chunk while keeping the winning chunk's heading and excerpt. Default `max_chunks_per_note = 24` prevents 500 KB+ auto-generated log dumps from dominating CPU embedding time.

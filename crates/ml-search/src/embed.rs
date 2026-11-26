@@ -18,6 +18,30 @@ pub const PINNED_MINILM_ONNX_SHA256: &str =
     "afdb6f1a0e45b715d0bb9b11772f032c399babd23bfc31fed1c170afc848bdb1";
 pub const PINNED_MINILM_TOKENIZER_SHA256: &str =
     "da0e79933b9ed51798a3ae27893d3c5fa4a201126cef75586296df9b4d2c62a0";
+pub const PINNED_MINILM_CONFIG_SHA256: &str =
+    "7135149f7cffa1a573466c6e4d8423ed73b62fd2332c575bf738a0d033f70df7";
+pub const PINNED_MINILM_SPECIAL_TOKENS_SHA256: &str =
+    "b6d346be366a7d1d48332dbc9fdf3bf8960b5d879522b7799ddba59e76237ee3";
+pub const PINNED_MINILM_TOKENIZER_CONFIG_SHA256: &str =
+    "9261e7d79b44c8195c1cada2b453e55b00aeb81e907a6664974b4d7776172ab3";
+
+/// Expected SHA-256 digests for all 5 files in a pinned ONNX model snapshot.
+#[derive(Debug, Clone, Copy)]
+pub struct PinnedSnapshotHashes {
+    pub onnx: &'static str,
+    pub tokenizer: &'static str,
+    pub config: &'static str,
+    pub special_tokens_map: &'static str,
+    pub tokenizer_config: &'static str,
+}
+
+pub const PINNED_MINILM_HASHES: PinnedSnapshotHashes = PinnedSnapshotHashes {
+    onnx: PINNED_MINILM_ONNX_SHA256,
+    tokenizer: PINNED_MINILM_TOKENIZER_SHA256,
+    config: PINNED_MINILM_CONFIG_SHA256,
+    special_tokens_map: PINNED_MINILM_SPECIAL_TOKENS_SHA256,
+    tokenizer_config: PINNED_MINILM_TOKENIZER_CONFIG_SHA256,
+};
 
 /// Compute lowercase hex SHA-256 digest of a byte slice.
 pub fn compute_sha256_hex(bytes: &[u8]) -> String {
@@ -288,11 +312,11 @@ impl OnnxEmbedder {
     }
 
     /// Load a pinned ONNX model strictly from a local directory with zero network access,
-    /// verifying SHA-256 integrity before initializing ONNX Runtime.
+    /// verifying SHA-256 integrity of the ONNX weights, tokenizer, and all 3 sidecar configs
+    /// before initializing ONNX Runtime.
     pub fn try_new_from_local_dir(
         model_dir: &Path,
-        expected_onnx_sha256: Option<&str>,
-        expected_tokenizer_sha256: Option<&str>,
+        expected: PinnedSnapshotHashes,
     ) -> anyhow::Result<Self> {
         use fastembed::{InitOptionsUserDefined, Pooling, TextEmbedding, TokenizerFiles, UserDefinedEmbeddingModel};
 
@@ -313,17 +337,27 @@ impl OnnxEmbedder {
             })?;
 
         let onnx_file = std::fs::read(onnx_path)?;
-        if let Some(expected) = expected_onnx_sha256 {
-            verify_sha256(&onnx_file, expected, &onnx_path.display().to_string())?;
-        }
+        verify_sha256(&onnx_file, expected.onnx, &onnx_path.display().to_string())?;
 
         let tokenizer_file = std::fs::read(model_dir.join("tokenizer.json"))?;
-        if let Some(expected) = expected_tokenizer_sha256 {
-            verify_sha256(&tokenizer_file, expected, "tokenizer.json")?;
-        }
+        verify_sha256(&tokenizer_file, expected.tokenizer, "tokenizer.json")?;
+
         let config_file = std::fs::read(model_dir.join("config.json"))?;
+        verify_sha256(&config_file, expected.config, "config.json")?;
+
         let special_tokens_map_file = std::fs::read(model_dir.join("special_tokens_map.json"))?;
+        verify_sha256(
+            &special_tokens_map_file,
+            expected.special_tokens_map,
+            "special_tokens_map.json",
+        )?;
+
         let tokenizer_config_file = std::fs::read(model_dir.join("tokenizer_config.json"))?;
+        verify_sha256(
+            &tokenizer_config_file,
+            expected.tokenizer_config,
+            "tokenizer_config.json",
+        )?;
 
         let user_model = UserDefinedEmbeddingModel::new(
             onnx_file,
@@ -348,109 +382,78 @@ impl OnnxEmbedder {
     }
 
     /// Initialize local ONNX embedder with optional local `model_path` and `offline` flag.
-    /// For the default `all-MiniLM-L6-v2-q`, downloads only from the pinned revision
-    /// `751bff37182d3f1213fa05d7196b954e230abad9` and verifies SHA-256 on every load.
+    /// Only pinned, SHA-256-verified models are permitted (`all-MiniLM-L6-v2-q` at revision
+    /// `751bff37182d3f1213fa05d7196b954e230abad9`); unpinned model names fail closed.
     pub fn try_new_with_options(
         model_name: &str,
         cache_dir: PathBuf,
         local_model_path: Option<&Path>,
         offline: bool,
     ) -> anyhow::Result<Self> {
-        if let Some(dir) = local_model_path {
-            return Self::try_new_from_local_dir(
-                dir,
-                Some(PINNED_MINILM_ONNX_SHA256),
-                Some(PINNED_MINILM_TOKENIZER_SHA256),
-            );
-        }
-
         let lower = model_name.to_lowercase();
         let is_default_pinned = lower.is_empty()
             || lower == "all-minilm-l6-v2-q"
-            || lower.starts_with("all-minilm-l6-v2-q@");
+            || lower == format!("all-minilm-l6-v2-q@{}", &PINNED_MINILM_REVISION[..8]);
 
-        if is_default_pinned {
-            let snapshot_dir = cache_dir
-                .join("models--Xenova--all-MiniLM-L6-v2")
-                .join("snapshots")
-                .join(PINNED_MINILM_REVISION);
-
-            let required_files = [
-                "onnx/model_quantized.onnx",
-                "tokenizer.json",
-                "config.json",
-                "special_tokens_map.json",
-                "tokenizer_config.json",
-            ];
-            let all_present = required_files
-                .iter()
-                .all(|rel| snapshot_dir.join(rel).is_file());
-
-            if !all_present {
-                if offline {
-                    anyhow::bail!(
-                        "Offline mode is enabled and pinned ONNX snapshot {} is not present in {}",
-                        PINNED_MINILM_REVISION,
-                        snapshot_dir.display()
-                    );
-                }
-                for rel in &required_files {
-                    let dst = snapshot_dir.join(rel);
-                    if dst.is_file() {
-                        continue;
-                    }
-                    if let Some(parent) = dst.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    let url = format!(
-                        "https://huggingface.co/{}/resolve/{}/{}",
-                        PINNED_MINILM_REPO, PINNED_MINILM_REVISION, rel
-                    );
-                    let resp = ureq::get(&url).call().map_err(|e| {
-                        anyhow::anyhow!("Failed to download pinned ONNX asset {}: {}", url, e)
-                    })?;
-                    let mut bytes = Vec::new();
-                    std::io::Read::read_to_end(&mut resp.into_reader(), &mut bytes)?;
-                    if *rel == "onnx/model_quantized.onnx" {
-                        verify_sha256(&bytes, PINNED_MINILM_ONNX_SHA256, rel)?;
-                    } else if *rel == "tokenizer.json" {
-                        verify_sha256(&bytes, PINNED_MINILM_TOKENIZER_SHA256, rel)?;
-                    }
-                    std::fs::write(&dst, &bytes)?;
-                }
-            }
-
-            return Self::try_new_from_local_dir(
-                &snapshot_dir,
-                Some(PINNED_MINILM_ONNX_SHA256),
-                Some(PINNED_MINILM_TOKENIZER_SHA256),
-            );
-        }
-
-        if offline {
+        if !is_default_pinned {
             anyhow::bail!(
-                "Offline mode requires either the pinned default model or an explicit `model_path`."
+                "Unsupported or unpinned ONNX model '{}': only pinned SHA-256-verified model 'all-MiniLM-L6-v2-q' (rev {}) is permitted.",
+                model_name,
+                PINNED_MINILM_REVISION
             );
         }
 
-        use fastembed::{EmbeddingModel, InitOptions, TextEmbedding};
-        std::fs::create_dir_all(&cache_dir)?;
-        let (fe_model, canonical_id, dim) = match lower.as_str() {
-            "all-minilm-l6-v2" => (EmbeddingModel::AllMiniLML6V2, "all-MiniLM-L6-v2", 384),
-            "bge-small-en-v1.5-q" => (EmbeddingModel::BGESmallENV15Q, "bge-small-en-v1.5-q", 384),
-            "bge-small-en-v1.5" => (EmbeddingModel::BGESmallENV15, "bge-small-en-v1.5", 384),
-            _ => (EmbeddingModel::AllMiniLML6V2Q, "all-MiniLM-L6-v2-q", 384),
-        };
-        let opts = InitOptions::new(fe_model)
-            .with_cache_dir(cache_dir)
-            .with_max_length(ONNX_MAX_LENGTH)
-            .with_show_download_progress(false);
-        let model = TextEmbedding::try_new(opts)?;
-        Ok(Self {
-            model_id: canonical_id.to_string(),
-            dim,
-            inner: std::sync::Mutex::new(model),
-        })
+        if let Some(dir) = local_model_path {
+            return Self::try_new_from_local_dir(dir, PINNED_MINILM_HASHES);
+        }
+
+        let snapshot_dir = cache_dir
+            .join("models--Xenova--all-MiniLM-L6-v2")
+            .join("snapshots")
+            .join(PINNED_MINILM_REVISION);
+
+        let required_files: [(&str, &str); 5] = [
+            ("onnx/model_quantized.onnx", PINNED_MINILM_ONNX_SHA256),
+            ("tokenizer.json", PINNED_MINILM_TOKENIZER_SHA256),
+            ("config.json", PINNED_MINILM_CONFIG_SHA256),
+            ("special_tokens_map.json", PINNED_MINILM_SPECIAL_TOKENS_SHA256),
+            ("tokenizer_config.json", PINNED_MINILM_TOKENIZER_CONFIG_SHA256),
+        ];
+        let all_present = required_files
+            .iter()
+            .all(|(rel, _)| snapshot_dir.join(rel).is_file());
+
+        if !all_present {
+            if offline {
+                anyhow::bail!(
+                    "Offline mode is enabled and pinned ONNX snapshot {} is not present in {}",
+                    PINNED_MINILM_REVISION,
+                    snapshot_dir.display()
+                );
+            }
+            for (rel, expected_sha) in &required_files {
+                let dst = snapshot_dir.join(rel);
+                if dst.is_file() {
+                    continue;
+                }
+                if let Some(parent) = dst.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let url = format!(
+                    "https://huggingface.co/{}/resolve/{}/{}",
+                    PINNED_MINILM_REPO, PINNED_MINILM_REVISION, rel
+                );
+                let resp = ureq::get(&url).call().map_err(|e| {
+                    anyhow::anyhow!("Failed to download pinned ONNX asset {}: {}", url, e)
+                })?;
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut resp.into_reader(), &mut bytes)?;
+                verify_sha256(&bytes, expected_sha, rel)?;
+                std::fs::write(&dst, &bytes)?;
+            }
+        }
+
+        Self::try_new_from_local_dir(&snapshot_dir, PINNED_MINILM_HASHES)
     }
 }
 
@@ -612,6 +615,120 @@ mod tests {
             .err()
             .expect("offline mode with empty cache must fail without downloading");
         assert!(err2.to_string().contains("Offline mode is enabled"));
+    }
+
+    #[cfg(feature = "local-onnx")]
+    #[test]
+    fn unpinned_non_default_model_fails_closed() -> anyhow::Result<()> {
+        let tmp = std::env::temp_dir().join(format!("ml_unpinned_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mut vault = ml_core::Vault::init(
+            &tmp,
+            "Unpinned Test",
+            ml_core::VaultScope::Personal,
+            ml_core::AutonomyMode::Autopilot,
+        )?;
+        vault.config.rag.model = "bge-small-en-v1.5".to_string();
+        vault.config.rag.offline = true;
+        vault
+            .config
+            .save(&tmp.join(".memorylink").join("config.toml"))?;
+
+        let err = crate::SearchEngine::search_vault(&vault, "test", None, 5, 200, Some(true), None)
+            .err()
+            .expect("unpinned model must fail closed in search_vault");
+        assert!(
+            err.to_string().contains("Unsupported or unpinned ONNX model"),
+            "unexpected error: {}",
+            err
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+        Ok(())
+    }
+
+    #[cfg(feature = "local-onnx")]
+    #[test]
+    fn tampered_onnx_tokenizer_and_sidecar_fail_closed_in_loader_and_search_vault() -> anyhow::Result<()> {
+        let src = std::env::temp_dir()
+            .join("memorylink_onnx_test_models")
+            .join("models--Xenova--all-MiniLM-L6-v2")
+            .join("snapshots")
+            .join(PINNED_MINILM_REVISION);
+        assert!(
+            src.join("onnx").join("model_quantized.onnx").is_file(),
+            "Pinned ONNX snapshot is required for tamper tests at {}",
+            src.display()
+        );
+
+        let copy_snapshot = |dst: &Path| -> anyhow::Result<()> {
+            let _ = std::fs::remove_dir_all(dst);
+            std::fs::create_dir_all(dst.join("onnx"))?;
+            for rel in [
+                "onnx/model_quantized.onnx",
+                "tokenizer.json",
+                "config.json",
+                "special_tokens_map.json",
+                "tokenizer_config.json",
+            ] {
+                std::fs::copy(src.join(rel), dst.join(rel))?;
+            }
+            Ok(())
+        };
+
+        let tmp_vault = std::env::temp_dir().join(format!("ml_tamper_vault_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_vault);
+        let mut vault = ml_core::Vault::init(
+            &tmp_vault,
+            "Tamper Vault",
+            ml_core::VaultScope::Personal,
+            ml_core::AutonomyMode::Autopilot,
+        )?;
+        vault.config.rag.offline = true;
+
+        for (label, rel_to_corrupt) in [
+            ("onnx", "onnx/model_quantized.onnx"),
+            ("tokenizer", "tokenizer.json"),
+            ("config_sidecar", "config.json"),
+        ] {
+            let snap_copy = std::env::temp_dir()
+                .join(format!("ml_tamper_snap_{}_{}", label, std::process::id()));
+            copy_snapshot(&snap_copy)?;
+
+            // Flip 1 byte in target file
+            let target = snap_copy.join(rel_to_corrupt);
+            let mut bytes = std::fs::read(&target)?;
+            bytes[0] ^= 0xFF;
+            std::fs::write(&target, &bytes)?;
+
+            // 1. Direct loader must fail closed
+            let loader_err = OnnxEmbedder::try_new_from_local_dir(&snap_copy, PINNED_MINILM_HASHES)
+                .err()
+                .unwrap_or_else(|| panic!("loader must reject tampered {}", label));
+            assert!(
+                loader_err.to_string().contains("SHA-256 verification failed"),
+                "loader error for {}: {}",
+                label,
+                loader_err
+            );
+
+            // 2. Production SearchEngine::search_vault must ALSO fail closed (no silent BM25 fallback)
+            vault.config.rag.model_path = Some(snap_copy.to_string_lossy().to_string());
+            let search_err =
+                crate::SearchEngine::search_vault(&vault, "MemoryLink", None, 5, 200, Some(true), None)
+                    .err()
+                    .unwrap_or_else(|| panic!("search_vault must fail closed on tampered {}", label));
+            assert!(
+                search_err.to_string().contains("SHA-256 verification failed"),
+                "search_vault error for {}: {}",
+                label,
+                search_err
+            );
+
+            let _ = std::fs::remove_dir_all(&snap_copy);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_vault);
+        Ok(())
     }
 
     #[test]
