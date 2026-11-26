@@ -1,7 +1,50 @@
 use crate::chunker::NoteChunk;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+/// Bounded ONNX inference parameters to prevent ONNX Runtime's CPU memory arena from
+/// growing to multi-gigabyte high-water marks (e.g. [256, 12, 512, 512] FP32 attention).
+/// `all-MiniLM-L6-v2` has a native 256-token sequence length; sub-batching sequentially
+/// at 16 keeps attention tensors small (~50 MB) and prevents Rayon x intra-op thread oversubscription.
+pub const ONNX_MAX_BATCH_SIZE: usize = 16;
+pub const ONNX_MAX_LENGTH: usize = 256;
+
+/// Pinned Hugging Face repository and immutable commit revision for the default quantized ONNX model.
+pub const PINNED_MINILM_REPO: &str = "Xenova/all-MiniLM-L6-v2";
+pub const PINNED_MINILM_REVISION: &str = "751bff37182d3f1213fa05d7196b954e230abad9";
+pub const PINNED_MINILM_ONNX_SHA256: &str =
+    "afdb6f1a0e45b715d0bb9b11772f032c399babd23bfc31fed1c170afc848bdb1";
+pub const PINNED_MINILM_TOKENIZER_SHA256: &str =
+    "da0e79933b9ed51798a3ae27893d3c5fa4a201126cef75586296df9b4d2c62a0";
+
+/// Compute lowercase hex SHA-256 digest of a byte slice.
+pub fn compute_sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{:02x}", b);
+    }
+    out
+}
+
+/// Verify that `bytes` matches `expected_hex` (case-insensitive SHA-256).
+pub fn verify_sha256(bytes: &[u8], expected_hex: &str, label: &str) -> anyhow::Result<()> {
+    let actual = compute_sha256_hex(bytes);
+    if !actual.eq_ignore_ascii_case(expected_hex.trim()) {
+        anyhow::bail!(
+            "SHA-256 verification failed for {}: expected {}, got {}",
+            label,
+            expected_hex.to_lowercase(),
+            actual
+        );
+    }
+    Ok(())
+}
 
 /// Local embedding backend interface (Phase 2 ONNX or test stub).
 pub trait Embedder: Send + Sync {
@@ -90,8 +133,13 @@ impl VectorCache {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let json = serde_json::to_string(self)?;
-        std::fs::write(path, json)?;
+        let tmp = path.with_extension("json.tmp");
+        {
+            let file = std::fs::File::create(&tmp)?;
+            let writer = std::io::BufWriter::new(file);
+            serde_json::to_writer(writer, self)?;
+        }
+        std::fs::rename(&tmp, path)?;
         Ok(())
     }
 
@@ -130,8 +178,8 @@ impl VectorCache {
 
         let newly_embedded = to_embed.len();
         if !to_embed.is_empty() {
-            // Embed in bounded batches of 64 to keep peak RAM low
-            for batch in to_embed.chunks(64) {
+            // Embed in small bounded batches so ONNX Runtime's CPU memory arena stays flat
+            for batch in to_embed.chunks(ONNX_MAX_BATCH_SIZE) {
                 let texts: Vec<String> = batch.iter().map(|c| c.text.clone()).collect();
                 let vectors = embedder.embed_batch(&texts)?;
                 if vectors.len() != batch.len() {
@@ -224,6 +272,8 @@ fn fnv1a_u64(bytes: &[u8]) -> u64 {
 }
 
 /// Local ONNX embedding backend backed by `fastembed` (ONNX Runtime, zero cloud APIs).
+/// Pins `Xenova/all-MiniLM-L6-v2` to immutable revision `751bff37182d3f1213fa05d7196b954e230abad9`
+/// and verifies SHA-256 on load, with an explicit offline local-directory loader.
 #[cfg(feature = "local-onnx")]
 pub struct OnnxEmbedder {
     model_id: String,
@@ -234,20 +284,167 @@ pub struct OnnxEmbedder {
 #[cfg(feature = "local-onnx")]
 impl OnnxEmbedder {
     pub fn try_new(model_name: &str, cache_dir: PathBuf) -> anyhow::Result<Self> {
-        use fastembed::{EmbeddingModel, InitOptions, TextEmbedding};
+        Self::try_new_with_options(model_name, cache_dir, None, false)
+    }
 
+    /// Load a pinned ONNX model strictly from a local directory with zero network access,
+    /// verifying SHA-256 integrity before initializing ONNX Runtime.
+    pub fn try_new_from_local_dir(
+        model_dir: &Path,
+        expected_onnx_sha256: Option<&str>,
+        expected_tokenizer_sha256: Option<&str>,
+    ) -> anyhow::Result<Self> {
+        use fastembed::{InitOptionsUserDefined, Pooling, TextEmbedding, TokenizerFiles, UserDefinedEmbeddingModel};
+
+        let onnx_candidates = [
+            model_dir.join("onnx").join("model_quantized.onnx"),
+            model_dir.join("model_quantized.onnx"),
+            model_dir.join("onnx").join("model.onnx"),
+            model_dir.join("model.onnx"),
+        ];
+        let onnx_path = onnx_candidates
+            .iter()
+            .find(|p| p.is_file())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Offline ONNX model file not found in {} (expected onnx/model_quantized.onnx or model_quantized.onnx)",
+                    model_dir.display()
+                )
+            })?;
+
+        let onnx_file = std::fs::read(onnx_path)?;
+        if let Some(expected) = expected_onnx_sha256 {
+            verify_sha256(&onnx_file, expected, &onnx_path.display().to_string())?;
+        }
+
+        let tokenizer_file = std::fs::read(model_dir.join("tokenizer.json"))?;
+        if let Some(expected) = expected_tokenizer_sha256 {
+            verify_sha256(&tokenizer_file, expected, "tokenizer.json")?;
+        }
+        let config_file = std::fs::read(model_dir.join("config.json"))?;
+        let special_tokens_map_file = std::fs::read(model_dir.join("special_tokens_map.json"))?;
+        let tokenizer_config_file = std::fs::read(model_dir.join("tokenizer_config.json"))?;
+
+        let user_model = UserDefinedEmbeddingModel::new(
+            onnx_file,
+            TokenizerFiles {
+                tokenizer_file,
+                config_file,
+                special_tokens_map_file,
+                tokenizer_config_file,
+            },
+        )
+        .with_pooling(Pooling::Mean);
+
+        let model = TextEmbedding::try_new_from_user_defined(
+            user_model,
+            InitOptionsUserDefined::new().with_max_length(ONNX_MAX_LENGTH),
+        )?;
+        Ok(Self {
+            model_id: format!("all-MiniLM-L6-v2-q@{}", &PINNED_MINILM_REVISION[..8]),
+            dim: 384,
+            inner: std::sync::Mutex::new(model),
+        })
+    }
+
+    /// Initialize local ONNX embedder with optional local `model_path` and `offline` flag.
+    /// For the default `all-MiniLM-L6-v2-q`, downloads only from the pinned revision
+    /// `751bff37182d3f1213fa05d7196b954e230abad9` and verifies SHA-256 on every load.
+    pub fn try_new_with_options(
+        model_name: &str,
+        cache_dir: PathBuf,
+        local_model_path: Option<&Path>,
+        offline: bool,
+    ) -> anyhow::Result<Self> {
+        if let Some(dir) = local_model_path {
+            return Self::try_new_from_local_dir(
+                dir,
+                Some(PINNED_MINILM_ONNX_SHA256),
+                Some(PINNED_MINILM_TOKENIZER_SHA256),
+            );
+        }
+
+        let lower = model_name.to_lowercase();
+        let is_default_pinned = lower.is_empty()
+            || lower == "all-minilm-l6-v2-q"
+            || lower.starts_with("all-minilm-l6-v2-q@");
+
+        if is_default_pinned {
+            let snapshot_dir = cache_dir
+                .join("models--Xenova--all-MiniLM-L6-v2")
+                .join("snapshots")
+                .join(PINNED_MINILM_REVISION);
+
+            let required_files = [
+                "onnx/model_quantized.onnx",
+                "tokenizer.json",
+                "config.json",
+                "special_tokens_map.json",
+                "tokenizer_config.json",
+            ];
+            let all_present = required_files
+                .iter()
+                .all(|rel| snapshot_dir.join(rel).is_file());
+
+            if !all_present {
+                if offline {
+                    anyhow::bail!(
+                        "Offline mode is enabled and pinned ONNX snapshot {} is not present in {}",
+                        PINNED_MINILM_REVISION,
+                        snapshot_dir.display()
+                    );
+                }
+                for rel in &required_files {
+                    let dst = snapshot_dir.join(rel);
+                    if dst.is_file() {
+                        continue;
+                    }
+                    if let Some(parent) = dst.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    let url = format!(
+                        "https://huggingface.co/{}/resolve/{}/{}",
+                        PINNED_MINILM_REPO, PINNED_MINILM_REVISION, rel
+                    );
+                    let resp = ureq::get(&url).call().map_err(|e| {
+                        anyhow::anyhow!("Failed to download pinned ONNX asset {}: {}", url, e)
+                    })?;
+                    let mut bytes = Vec::new();
+                    std::io::Read::read_to_end(&mut resp.into_reader(), &mut bytes)?;
+                    if *rel == "onnx/model_quantized.onnx" {
+                        verify_sha256(&bytes, PINNED_MINILM_ONNX_SHA256, rel)?;
+                    } else if *rel == "tokenizer.json" {
+                        verify_sha256(&bytes, PINNED_MINILM_TOKENIZER_SHA256, rel)?;
+                    }
+                    std::fs::write(&dst, &bytes)?;
+                }
+            }
+
+            return Self::try_new_from_local_dir(
+                &snapshot_dir,
+                Some(PINNED_MINILM_ONNX_SHA256),
+                Some(PINNED_MINILM_TOKENIZER_SHA256),
+            );
+        }
+
+        if offline {
+            anyhow::bail!(
+                "Offline mode requires either the pinned default model or an explicit `model_path`."
+            );
+        }
+
+        use fastembed::{EmbeddingModel, InitOptions, TextEmbedding};
         std::fs::create_dir_all(&cache_dir)?;
-        let (fe_model, canonical_id, dim) = match model_name.to_lowercase().as_str() {
+        let (fe_model, canonical_id, dim) = match lower.as_str() {
             "all-minilm-l6-v2" => (EmbeddingModel::AllMiniLML6V2, "all-MiniLM-L6-v2", 384),
             "bge-small-en-v1.5-q" => (EmbeddingModel::BGESmallENV15Q, "bge-small-en-v1.5-q", 384),
             "bge-small-en-v1.5" => (EmbeddingModel::BGESmallENV15, "bge-small-en-v1.5", 384),
             _ => (EmbeddingModel::AllMiniLML6V2Q, "all-MiniLM-L6-v2-q", 384),
         };
-
         let opts = InitOptions::new(fe_model)
             .with_cache_dir(cache_dir)
+            .with_max_length(ONNX_MAX_LENGTH)
             .with_show_download_progress(false);
-
         let model = TextEmbedding::try_new(opts)?;
         Ok(Self {
             model_id: canonical_id.to_string(),
@@ -275,17 +472,23 @@ impl Embedder for OnnxEmbedder {
             .inner
             .lock()
             .map_err(|_| anyhow::anyhow!("ONNX embedder lock poisoned"))?;
-        let mut vectors = guard.embed(texts.to_vec(), None)?;
-        // Ensure L2 normalization
-        for v in &mut vectors {
-            let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-            if norm > 1e-8 {
-                for x in v.iter_mut() {
-                    *x /= norm;
+        let mut all_vectors = Vec::with_capacity(texts.len());
+        // Process in sequential sub-batches of at most ONNX_MAX_BATCH_SIZE so fastembed's
+        // internal `par_chunks` never runs concurrent ONNX sessions and the CPU memory arena
+        // stays bounded to a single small batch.
+        for sub in texts.chunks(ONNX_MAX_BATCH_SIZE) {
+            let mut vectors = guard.embed(sub.to_vec(), Some(sub.len()))?;
+            for v in &mut vectors {
+                let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+                if norm > 1e-8 {
+                    for x in v.iter_mut() {
+                        *x /= norm;
+                    }
                 }
             }
+            all_vectors.extend(vectors);
         }
-        Ok(vectors)
+        Ok(all_vectors)
     }
 }
 
@@ -380,7 +583,99 @@ mod tests {
         Ok(())
     }
 
-    /// Real local ONNX smoke test (downloads/uses cached AllMiniLML6V2Q locally, zero cloud API).
+    #[test]
+    fn verify_sha256_accepts_matching_and_rejects_tampered_bytes() {
+        let payload = b"memorylink-onnx-integrity-check";
+        let digest = compute_sha256_hex(payload);
+        assert!(verify_sha256(payload, &digest, "test.onnx").is_ok());
+
+        let tampered = b"memorylink-onnx-integrity-checx";
+        let err = verify_sha256(tampered, &digest, "test.onnx").unwrap_err();
+        assert!(err.to_string().contains("SHA-256 verification failed"));
+    }
+
+    #[cfg(feature = "local-onnx")]
+    #[test]
+    fn offline_loader_rejects_missing_dir_without_network() {
+        let missing = std::env::temp_dir().join("memorylink_nonexistent_model_dir_xyz");
+        let err = OnnxEmbedder::try_new_with_options(
+            "all-MiniLM-L6-v2-q",
+            missing.clone(),
+            Some(&missing),
+            true,
+        )
+        .err()
+        .expect("missing local dir must fail cleanly");
+        assert!(err.to_string().contains("Offline ONNX model file not found"));
+
+        let err2 = OnnxEmbedder::try_new_with_options("all-MiniLM-L6-v2-q", missing, None, true)
+            .err()
+            .expect("offline mode with empty cache must fail without downloading");
+        assert!(err2.to_string().contains("Offline mode is enabled"));
+    }
+
+    #[test]
+    fn privacy_gate_with_embeddings_on_excludes_secret_from_vector_cache_and_citations() {
+        let notes = vec![
+            Note::new(
+                "03_Knowledges/Clean Guide.md".into(),
+                "Clean Guide".into(),
+                "knowledges".into(),
+                MemoryType::Semantic,
+                VaultScope::Personal,
+                "# Safe\nquarry_embed_probe architecture guide.".into(),
+            ),
+            Note::new(
+                "03_Knowledges/Secret Note.md".into(),
+                "Secret Note".into(),
+                "knowledges".into(),
+                MemoryType::Semantic,
+                VaultScope::Personal,
+                "# Leak\nquarry_embed_probe sk-proj-abcdefghijklmnopqrstuvwxyz123456".into(),
+            ),
+            Note::new(
+                "00_Wiki_Raw/Raw Inbox.md".into(),
+                "Raw Inbox".into(),
+                "knowledges".into(),
+                MemoryType::Semantic,
+                VaultScope::Personal,
+                "# Raw\nquarry_embed_probe raw inbox scratchpad.".into(),
+            ),
+        ];
+
+        let emb = HashEmbedder::new(64);
+        let mut cache = VectorCache::new(emb.model_id(), emb.dimension());
+        let opts = crate::SearchOptions {
+            use_embeddings: true,
+            use_wiki_prior: true,
+            secret_guard: true,
+            ..crate::SearchOptions::default()
+        };
+        let resp = crate::SearchEngine::search_hybrid(
+            &notes,
+            "quarry_embed_probe",
+            &opts,
+            Some(&emb),
+            Some(&mut cache),
+        );
+        assert_eq!(resp.retrieval_mode, "hybrid");
+        assert_eq!(resp.hits.len(), 1);
+        assert_eq!(resp.hits[0].rel_path, "03_Knowledges/Clean Guide.md");
+
+        // Verify neither the secret note nor 00_Wiki_Raw ever entered the vector cache
+        for entry in cache.entries.values() {
+            assert_ne!(entry.rel_path, "03_Knowledges/Secret Note.md");
+            assert_ne!(entry.rel_path, "00_Wiki_Raw/Raw Inbox.md");
+        }
+
+        let pkt = crate::SearchEngine::packet_from_response(resp, 1000);
+        assert_eq!(pkt.citations, vec!["03_Knowledges/Clean Guide.md"]);
+        assert!(!pkt.formatted_context.contains("Secret Note.md"));
+        assert!(!pkt.formatted_context.contains("Raw Inbox.md"));
+        assert!(!pkt.formatted_context.contains("sk-proj-"));
+    }
+
+    /// Real local ONNX smoke test (loads pinned revision 751bff37... with SHA-256 verification).
     /// Run explicitly with: `cargo test -p ml-search -- --ignored onnx_smoke_test`
     #[cfg(feature = "local-onnx")]
     #[test]

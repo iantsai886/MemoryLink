@@ -5,7 +5,7 @@ edition.workspace = true
 
 [features]
 default = ["local-onnx"]
-local-onnx = ["dep:fastembed"]
+local-onnx = ["dep:fastembed", "dep:ureq"]
 
 [dependencies]
 anyhow.workspace = true
@@ -14,3 +14,5 @@ ml-core = { path = "../ml-core" }
 ml-graph = { path = "../ml-graph" }
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
+ureq = { workspace = true, optional = true }

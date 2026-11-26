@@ -98,6 +98,13 @@ pub struct RagConfig {
     /// Local ONNX model identifier (default: "all-MiniLM-L6-v2-q").
     #[serde(default = "default_rag_model")]
     pub model: String,
+    /// Optional local directory containing a pre-downloaded/bundled ONNX model snapshot.
+    /// When set, MemoryLink loads directly from disk with zero network requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_path: Option<String>,
+    /// When true, never download models from the network; load only from `model_path` or local cache.
+    #[serde(default)]
+    pub offline: bool,
     /// Enable wiki-layer prior (00 MAP / 00 INDEX or native MOC notes).
     #[serde(default = "default_rag_true")]
     pub use_wiki_prior: bool,
@@ -130,6 +137,8 @@ impl Default for RagConfig {
         Self {
             enabled: true,
             model: default_rag_model(),
+            model_path: None,
+            offline: false,
             use_wiki_prior: true,
             max_chunk_chars: default_max_chunk_chars(),
             overlap_chars: default_overlap_chars(),

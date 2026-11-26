@@ -1734,6 +1734,8 @@ dependencies = [
  "ml-graph",
  "serde",
  "serde_json",
+ "sha2",
+ "ureq",
 ]
 
 [[package]]
