@@ -193,6 +193,12 @@ enum Commands {
         #[arg(long)]
         static_dir: Option<PathBuf>,
     },
+    /// Download and SHA-256-verify the pinned local ONNX embedding model snapshot
+    FetchModel {
+        /// Optional target cache directory (defaults to %TEMP%/memorylink_onnx_test_models)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
 }
 
 fn open_in_browser(url: &str) {
@@ -429,6 +435,17 @@ fn main() -> anyhow::Result<()> {
             static_dir,
         } => {
             launch_studio(vault, port, static_dir, true)?;
+        }
+        Commands::FetchModel { dir } => {
+            let target = dir.unwrap_or_else(|| {
+                std::env::temp_dir().join("memorylink_onnx_test_models")
+            });
+            let snap = ml_search::embed::OnnxEmbedder::ensure_pinned_snapshot(&target)?;
+            println!(
+                "Verified pinned ONNX snapshot ({}) ready at {}",
+                ml_search::embed::PINNED_MINILM_REVISION,
+                snap.display()
+            );
         }
     }
     Ok(())

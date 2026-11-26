@@ -70,6 +70,34 @@ pub fn verify_sha256(bytes: &[u8], expected_hex: &str, label: &str) -> anyhow::R
     Ok(())
 }
 
+/// Log full internal model-load diagnostics to local stderr and return a short, sanitized
+/// client-facing error code with zero absolute filesystem paths or SHA-256 hex digests.
+pub fn sanitize_model_error(err: anyhow::Error) -> anyhow::Error {
+    let detail = err.to_string();
+    eprintln!("[ml-search] model error detail: {}", detail);
+    if detail.contains("SHA-256 verification failed") {
+        anyhow::anyhow!(
+            "MODEL_INTEGRITY_ERROR: local embedding model failed integrity verification (see local logs)."
+        )
+    } else if detail.contains("Unsupported or unpinned ONNX model") {
+        anyhow::anyhow!(
+            "MODEL_UNPINNED_ERROR: requested embedding model is not in the pinned allowlist."
+        )
+    } else if detail.contains("Offline mode is enabled")
+        || detail.contains("Offline ONNX model file not found")
+        || detail.contains("cannot find the path")
+        || detail.contains("No such file")
+    {
+        anyhow::anyhow!(
+            "MODEL_OFFLINE_MISSING: local embedding model snapshot is not available offline."
+        )
+    } else {
+        anyhow::anyhow!(
+            "MODEL_LOAD_ERROR: failed to initialize local embedding model (see local logs)."
+        )
+    }
+}
+
 /// Local embedding backend interface (Phase 2 ONNX or test stub).
 pub trait Embedder: Send + Sync {
     fn model_id(&self) -> &str;
@@ -307,6 +335,48 @@ pub struct OnnxEmbedder {
 
 #[cfg(feature = "local-onnx")]
 impl OnnxEmbedder {
+    /// Download (if missing) and SHA-256-verify all 5 files of the pinned ONNX snapshot into `cache_dir`.
+    /// Returns the local snapshot directory path.
+    pub fn ensure_pinned_snapshot(cache_dir: &Path) -> anyhow::Result<PathBuf> {
+        let snapshot_dir = cache_dir
+            .join("models--Xenova--all-MiniLM-L6-v2")
+            .join("snapshots")
+            .join(PINNED_MINILM_REVISION);
+
+        let required_files: [(&str, &str); 5] = [
+            ("onnx/model_quantized.onnx", PINNED_MINILM_ONNX_SHA256),
+            ("tokenizer.json", PINNED_MINILM_TOKENIZER_SHA256),
+            ("config.json", PINNED_MINILM_CONFIG_SHA256),
+            ("special_tokens_map.json", PINNED_MINILM_SPECIAL_TOKENS_SHA256),
+            ("tokenizer_config.json", PINNED_MINILM_TOKENIZER_CONFIG_SHA256),
+        ];
+
+        for (rel, expected_sha) in &required_files {
+            let dst = snapshot_dir.join(rel);
+            if dst.is_file() {
+                let bytes = std::fs::read(&dst)?;
+                verify_sha256(&bytes, expected_sha, rel)?;
+                continue;
+            }
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let url = format!(
+                "https://huggingface.co/{}/resolve/{}/{}",
+                PINNED_MINILM_REPO, PINNED_MINILM_REVISION, rel
+            );
+            let resp = ureq::get(&url).call().map_err(|e| {
+                anyhow::anyhow!("Failed to download pinned ONNX asset {}: {}", url, e)
+            })?;
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut resp.into_reader(), &mut bytes)?;
+            verify_sha256(&bytes, expected_sha, rel)?;
+            std::fs::write(&dst, &bytes)?;
+        }
+
+        Ok(snapshot_dir)
+    }
+
     pub fn try_new(model_name: &str, cache_dir: PathBuf) -> anyhow::Result<Self> {
         Self::try_new_with_options(model_name, cache_dir, None, false)
     }
@@ -637,18 +707,16 @@ mod tests {
         let err = crate::SearchEngine::search_vault(&vault, "test", None, 5, 200, Some(true), None)
             .err()
             .expect("unpinned model must fail closed in search_vault");
-        assert!(
-            err.to_string().contains("Unsupported or unpinned ONNX model"),
-            "unexpected error: {}",
-            err
-        );
+        let msg = err.to_string();
+        assert!(msg.contains("MODEL_UNPINNED_ERROR"), "unexpected error: {}", msg);
+        assert!(!msg.contains(":\\") && !msg.contains("/Users/") && !msg.contains("snapshots"));
         let _ = std::fs::remove_dir_all(&tmp);
         Ok(())
     }
 
     #[cfg(feature = "local-onnx")]
     #[test]
-    fn tampered_onnx_tokenizer_and_sidecar_fail_closed_in_loader_and_search_vault() -> anyhow::Result<()> {
+    fn tampered_all_five_snapshot_files_fail_closed_with_sanitized_errors() -> anyhow::Result<()> {
         let src = std::env::temp_dir()
             .join("memorylink_onnx_test_models")
             .join("models--Xenova--all-MiniLM-L6-v2")
@@ -656,8 +724,7 @@ mod tests {
             .join(PINNED_MINILM_REVISION);
         assert!(
             src.join("onnx").join("model_quantized.onnx").is_file(),
-            "Pinned ONNX snapshot is required for tamper tests at {}",
-            src.display()
+            "Pinned ONNX snapshot is required for tamper tests; run `cargo run -p ml-cli -- fetch-model`"
         );
 
         let copy_snapshot = |dst: &Path| -> anyhow::Result<()> {
@@ -689,6 +756,8 @@ mod tests {
             ("onnx", "onnx/model_quantized.onnx"),
             ("tokenizer", "tokenizer.json"),
             ("config_sidecar", "config.json"),
+            ("special_tokens_map", "special_tokens_map.json"),
+            ("tokenizer_config", "tokenizer_config.json"),
         ] {
             let snap_copy = std::env::temp_dir()
                 .join(format!("ml_tamper_snap_{}_{}", label, std::process::id()));
@@ -700,7 +769,7 @@ mod tests {
             bytes[0] ^= 0xFF;
             std::fs::write(&target, &bytes)?;
 
-            // 1. Direct loader must fail closed
+            // 1. Direct loader must fail closed with detailed SHA-256 error
             let loader_err = OnnxEmbedder::try_new_from_local_dir(&snap_copy, PINNED_MINILM_HASHES)
                 .err()
                 .unwrap_or_else(|| panic!("loader must reject tampered {}", label));
@@ -711,18 +780,24 @@ mod tests {
                 loader_err
             );
 
-            // 2. Production SearchEngine::search_vault must ALSO fail closed (no silent BM25 fallback)
+            // 2. Production SearchEngine::search_vault must fail closed with sanitized short code
+            //    (no absolute filesystem paths and no raw SHA-256 hashes exposed to clients)
             vault.config.rag.model_path = Some(snap_copy.to_string_lossy().to_string());
             let search_err =
                 crate::SearchEngine::search_vault(&vault, "MemoryLink", None, 5, 200, Some(true), None)
                     .err()
                     .unwrap_or_else(|| panic!("search_vault must fail closed on tampered {}", label));
+            let msg = search_err.to_string();
             assert!(
-                search_err.to_string().contains("SHA-256 verification failed"),
+                msg.contains("MODEL_INTEGRITY_ERROR"),
                 "search_vault error for {}: {}",
                 label,
-                search_err
+                msg
             );
+            assert!(!msg.contains(":\\"), "leaked Windows path: {}", msg);
+            assert!(!msg.contains("/Users/"), "leaked macOS path: {}", msg);
+            assert!(!msg.contains("snapshots"), "leaked snapshot path: {}", msg);
+            assert!(!msg.contains(PINNED_MINILM_ONNX_SHA256), "leaked SHA-256: {}", msg);
 
             let _ = std::fs::remove_dir_all(&snap_copy);
         }
