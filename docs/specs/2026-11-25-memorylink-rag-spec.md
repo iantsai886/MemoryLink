@@ -43,19 +43,24 @@ When this work is complete, **MemoryLink** (`crates/ml-search`, wired into `ml-c
    - Sections exceeding `max_chunk_chars` (default `1000` chars) are split on paragraph/line boundaries with `overlap_chars` (default `120` chars) overlap.
    - Chunks matching `SecretGuard::scan` are excluded from indexing and retrieval.
 
-2. **Local ONNX Embeddings & Persistent Cache (`S2`):**
+2. **Local ONNX Embeddings, Pinned Revision, SHA-256 & Offline Mode (`S2`):**
    - Implemented behind a clean `Embedder` trait in `crates/ml-search`.
-   - Production implementation `OnnxEmbedder` runs local ONNX inference (`AllMiniLML6V2Q`, 384-dim, cosine-normalized) with model assets cached under `<vault>/.memorylink/models/` (or user-configured model cache directory).
-   - Chunk embeddings are persisted to `<vault>/.memorylink/embeddings/index.json` keyed by `(model_id, rel_path, chunk_index, content_hash)` so unchanged chunks are never re-embedded.
-   - `VaultConfig` gains an optional `[rag]` section (`enabled: bool`, `model: String`, `use_wiki_prior: bool`, `max_chunk_chars: usize`, `overlap_chars: usize`) with safe defaults so existing `config.toml` files load without breaking.
+   - Production implementation `OnnxEmbedder` runs local ONNX inference (`Xenova/all-MiniLM-L6-v2` quantized int8, 384-dim, cosine-normalized) pinned to immutable revision **`751bff37182d3f1213fa05d7196b954e230abad9`**.
+   - On every load, SHA-256 is verified for `onnx/model_quantized.onnx` (`afdb6f1a0e45b715d0bb9b11772f032c399babd23bfc31fed1c170afc848bdb1`) and `tokenizer.json` (`da0e79933b9ed51798a3ae27893d3c5fa4a201126cef75586296df9b4d2c62a0`) before initializing ONNX Runtime.
+   - Supports air-gapped offline loading via `model_path` (local snapshot directory, zero network download) and `offline: bool` in `RagConfig`.
+   - Chunk embeddings are persisted to `<vault>/.memorylink/embeddings/index.json` keyed by `(model_id, rel_path#chunk_index, content_hash)` so unchanged chunks are never re-embedded.
+   - `VaultConfig` gains an optional `[rag]` section (`enabled`, `model`, `model_path`, `offline`, `use_wiki_prior`, `max_chunk_chars`, `overlap_chars`) with safe defaults so existing `config.toml` files load without breaking.
    - If embeddings are disabled or the local ONNX model is unavailable offline, search degrades gracefully to BM25 + graph (+ wiki prior) without failing.
 
-3. **Hybrid Fusion: BM25 + Vector + Graph (`S3`):**
-   - Lexical signal: chunk-level BM25 (with title, tags, aliases, and heading boosts), aggregated to note level by best-scoring chunk while keeping the winning chunk's heading and excerpt.
-   - Semantic signal: cosine similarity between query vector and chunk vectors; note vector score is the maximum chunk cosine similarity above a noise floor (`min_vector_score = 0.25`).
+3. **Hybrid Fusion: BM25 + Vector + Graph & Abstention Guard (`S3`):**
+   - Lexical signal: chunk-level BM25 (with title, tags, aliases, and heading boosts), aggregated to note level by best-scoring chunk while keeping the winning chunk's heading and excerpt. Default `max_chunks_per_note = 24` prevents 500 KB+ auto-generated log dumps from dominating CPU embedding time.
+   - Semantic signal: cosine similarity between query vector and chunk vectors; note vector score is the maximum chunk cosine similarity above **`min_vector_score = 0.35`** (benchmarked against `0.25` on the 3,610-note Brain vault: both `0.25` and `0.35` scored 15/18 Top-5, 12/18 Top-1, 0.7333 MRR@5, and 2/2 abstention in Mode 4; `0.35` is kept as the default for tighter short-query noise filtering).
    - Graph authority signal: `KnowledgeGraph` incoming backlinks (`ln_1p(backlinks)`) and normalized PageRank `hub_score`.
-   - Fusion rule: weighted Reciprocal Rank Fusion (RRF, `k = 60.0`) over BM25 rank and Vector rank (`w_bm25 = 1.0`, `w_vec = 1.0`), plus bounded graph authority bonus and wiki-layer prior boost. Notes with `status == "superseded"` are penalized (`* 0.35`).
-   - Abstention guard: queries with zero lexical match and no chunk exceeding the vector noise floor return empty results (supporting unanswerable/abstention queries cleanly).
+   - Fusion rule: weighted Reciprocal Rank Fusion (RRF, `k = 60.0`) over BM25 rank and Vector rank (`w_bm25 = 1.0`, `w_vec = 1.0`), plus bounded graph authority bonus and wiki-layer prior boost. Retired notes (`superseded`, `archived`, `superseded_by`, `SUPERSEDED`/`BACKUP `) are penalized (`× 0.25`).
+   - **Strict grounding & abstention guard:**
+     - Wiki-layer prior and graph authority are re-ranking signals only and can never promote an ungrounded note into results.
+     - Long natural-language queries (≥ 4 content tokens) require per-chunk IDF coverage `min_lexical_idf_coverage = 0.48` for lexical grounding, or `>= 0.55` cosine similarity (`>= 0.72` if requested head attribute tokens of a `"What is <attr> ..."` query are absent) for vector-only grounding.
+     - General `SecretGuard` credential & two-axis financial-PII extraction guard abstains on secret/account-balance extraction queries while allowing policy, scanning, and architecture questions.
 
 4. **Wiki-Layer Prior & Path Citations (`S4`):**
    - **Addendum A compatibility (optional, additive):** If a vault contains `00 MAP.md` at the root and/or folder-level `00 INDEX.md` files, parse their Markdown link tables (`[Title](<path.md>)` / `[[Wikilink]]`). Matching query terms against MAP folder summaries and INDEX row titles/summaries produces a first-stage prior boost for the linked target notes (skipping `superseded` rows; following `superseded_by` pointers when present).

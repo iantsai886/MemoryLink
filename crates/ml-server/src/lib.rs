@@ -716,13 +716,29 @@ mod tests {
     }
 
     #[test]
-    fn privacy_gate_excludes_secret_and_wiki_raw_from_server_search() -> anyhow::Result<()> {
+    fn privacy_gate_excludes_secret_and_wiki_raw_over_real_http_embeddings_on_and_off() -> anyhow::Result<()> {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
         let tmp = std::env::temp_dir().join(format!(
-            "memorylink_privacy_srv_{}",
+            "memorylink_privacy_http_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&tmp);
-        let vault = Vault::init(&tmp, "Server Privacy", VaultScope::Personal, AutonomyMode::Autopilot)?;
+        let mut vault = Vault::init(&tmp, "HTTP Privacy", VaultScope::Personal, AutonomyMode::Autopilot)?;
+        vault.config.rag.offline = true;
+        let pinned_dir = std::env::temp_dir()
+            .join("memorylink_onnx_test_models")
+            .join("models--Xenova--all-MiniLM-L6-v2")
+            .join("snapshots")
+            .join("751bff37182d3f1213fa05d7196b954e230abad9");
+        let has_local_onnx = pinned_dir.join("onnx").join("model_quantized.onnx").is_file();
+        if has_local_onnx {
+            vault.config.rag.model_path = Some(pinned_dir.to_string_lossy().to_string());
+        }
+        vault
+            .config
+            .save(&tmp.join(".memorylink").join("config.toml"))?;
 
         std::fs::write(
             tmp.join("03_Knowledges").join("Allowed Note.md"),
@@ -737,17 +753,65 @@ mod tests {
             "# Raw\nzephyrsrvprobe excluded raw note.",
         )?;
 
-        let resp = StudioServer::execute_search(&vault, "q=zephyrsrvprobe&embeddings=false")?;
-        let serialized = serde_json::to_string(&resp)?;
-        assert!(serialized.contains("03_Knowledges/Allowed Note.md"));
-        assert!(!serialized.contains("Leaked Token.md"));
-        assert!(!serialized.contains("Raw Dump.md"));
-        assert!(!serialized.contains("sk-proj-"));
+        // Bind a real loopback HTTP server on an ephemeral port and serve 2 requests
+        let http = Server::http("127.0.0.1:0")
+            .map_err(|e| anyhow::anyhow!("bind test server failed: {}", e))?;
+        let addr = http.server_addr().to_ip().expect("loopback ip addr");
+        let studio = StudioServer::new(tmp.clone(), None, addr.port());
 
-        let pkt = SearchEngine::packet_from_response(resp, 1000);
-        assert_eq!(pkt.citations, vec!["03_Knowledges/Allowed Note.md"]);
-        assert!(!pkt.formatted_context.contains("Leaked Token.md"));
-        assert!(!pkt.formatted_context.contains("Raw Dump.md"));
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok(mut req) = http.recv() {
+                    let resp = studio.route(&mut req);
+                    let _ = req.respond(with_cors(resp));
+                }
+            }
+        });
+
+        for query_str in [
+            "/api/search?q=zephyrsrvprobe&embeddings=false",
+            "/api/search?q=zephyrsrvprobe&embeddings=true",
+        ] {
+            let mut stream = TcpStream::connect(addr)?;
+            write!(
+                stream,
+                "GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                query_str
+            )?;
+            stream.flush()?;
+            let mut raw_resp = String::new();
+            stream.read_to_string(&mut raw_resp)?;
+            assert!(raw_resp.starts_with("HTTP/1.1 200"), "non-200 HTTP response: {}", raw_resp);
+            let body = raw_resp
+                .split_once("\r\n\r\n")
+                .map(|(_, b)| b)
+                .unwrap_or(&raw_resp);
+            assert!(body.contains("03_Knowledges/Allowed Note.md"), "missing allowed note: {}", body);
+            assert!(!body.contains("Leaked Token.md"), "leaked secret note over HTTP");
+            assert!(!body.contains("Raw Dump.md"), "leaked 00_Wiki_Raw over HTTP");
+            assert!(!body.contains("sk-proj-"), "leaked secret token over HTTP");
+
+            let parsed: ml_search::SearchResponse = serde_json::from_str(body)?;
+            if query_str.contains("embeddings=true") && has_local_onnx {
+                assert_eq!(parsed.retrieval_mode, "hybrid");
+            }
+            let pkt = SearchEngine::packet_from_response(parsed, 1000);
+            assert_eq!(pkt.citations, vec!["03_Knowledges/Allowed Note.md"]);
+            assert!(!pkt.formatted_context.contains("Leaked Token.md"));
+            assert!(!pkt.formatted_context.contains("Raw Dump.md"));
+        }
+
+        let _ = handle.join();
+
+        let cache_path = tmp.join(".memorylink").join("embeddings").join("index.json");
+        if has_local_onnx {
+            assert!(cache_path.is_file(), "expected vector cache on embeddings=true HTTP call");
+            let cache_raw = std::fs::read_to_string(&cache_path)?;
+            assert!(cache_raw.contains("03_Knowledges/Allowed Note.md"));
+            assert!(!cache_raw.contains("Leaked Token.md"));
+            assert!(!cache_raw.contains("Raw Dump.md"));
+            assert!(!cache_raw.contains("sk-proj-"));
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
         Ok(())

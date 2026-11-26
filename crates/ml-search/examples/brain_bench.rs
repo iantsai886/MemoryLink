@@ -33,19 +33,32 @@ struct BenchSummary {
     abstention_clean: usize,
 }
 
-fn collect_markdown_notes(root: &Path, dir: &Path, out: &mut Vec<Note>) {
+const MAX_NOTE_BYTES: u64 = 2 * 1024 * 1024;
+
+fn collect_markdown_notes(root: &Path, dir: &Path, max_notes: Option<usize>, out: &mut Vec<Note>) {
+    if max_notes.is_some_and(|cap| out.len() >= cap) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
+        if max_notes.is_some_and(|cap| out.len() >= cap) {
+            return;
+        }
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
         if name.starts_with('.') {
             continue;
         }
         if path.is_dir() {
-            collect_markdown_notes(root, &path, out);
+            collect_markdown_notes(root, &path, max_notes, out);
         } else if path.extension().and_then(|s| s.to_str()) == Some("md") {
+            if let Ok(meta) = std::fs::metadata(&path) {
+                if meta.len() > MAX_NOTE_BYTES {
+                    continue;
+                }
+            }
             if let Ok(rel) = path.strip_prefix(root) {
                 let rel_str = rel.to_string_lossy().replace('\\', "/");
                 if rel_str.starts_with("00_Wiki_Raw/") {
@@ -66,6 +79,7 @@ fn run_suite(
     top_k: usize,
     use_wiki_prior: bool,
     max_chunks_per_note: usize,
+    min_vector_score: f32,
     embedder: Option<&OnnxEmbedder>,
     mut cache: Option<&mut VectorCache>,
 ) -> BenchSummary {
@@ -77,7 +91,7 @@ fn run_suite(
         use_wiki_prior,
         secret_guard: true,
         max_chunks_per_note,
-        min_vector_score: 0.35,
+        min_vector_score,
         ..SearchOptions::default()
     };
 
@@ -336,6 +350,9 @@ fn main() -> anyhow::Result<()> {
     let mut fixture_path: Option<PathBuf> = None;
     let mut run_native = false;
     let mut use_onnx = false;
+    let mut min_vector_score: f32 = 0.35;
+    let mut batch_size: usize = ml_search::embed::ONNX_MAX_BATCH_SIZE;
+    let mut max_notes: Option<usize> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -346,6 +363,21 @@ fn main() -> anyhow::Result<()> {
             }
             "--fixture" if i + 1 < args.len() => {
                 fixture_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--min-vector-score" if i + 1 < args.len() => {
+                min_vector_score = args[i + 1].parse().unwrap_or(0.35);
+                i += 2;
+            }
+            "--batch-size" if i + 1 < args.len() => {
+                batch_size = args[i + 1]
+                    .parse::<usize>()
+                    .unwrap_or(ml_search::embed::ONNX_MAX_BATCH_SIZE)
+                    .clamp(1, 32);
+                i += 2;
+            }
+            "--max-notes" if i + 1 < args.len() => {
+                max_notes = args[i + 1].parse::<usize>().ok().filter(|&n| n > 0);
                 i += 2;
             }
             "--native" => {
@@ -370,12 +402,13 @@ fn main() -> anyhow::Result<()> {
     if run_native || (vault_path.is_none() && fixture_path.is_none()) {
         let (notes, cases) = build_native_memorylink_fixture();
         println!(
-            "--- Native MemoryLink Vault Benchmark ({} notes, {} cases) ---\n",
+            "--- Native MemoryLink Vault Benchmark ({} notes, {} cases, min_vector_score={:.2}) ---\n",
             notes.len(),
-            cases.len()
+            cases.len(),
+            min_vector_score
         );
-        run_suite("Native: BM25 + Graph", &notes, &cases, 5, false, 24, None, None);
-        run_suite("Native: BM25 + Graph + Wiki (MOC)", &notes, &cases, 5, true, 24, None, None);
+        run_suite("Native: BM25 + Graph", &notes, &cases, 5, false, 24, min_vector_score, None, None);
+        run_suite("Native: BM25 + Graph + Wiki (MOC)", &notes, &cases, 5, true, 24, min_vector_score, None, None);
         if let Some(ref emb) = embedder {
             let mut cache = VectorCache::new(emb.model_id(), emb.dimension());
             run_suite(
@@ -385,6 +418,7 @@ fn main() -> anyhow::Result<()> {
                 5,
                 false,
                 24,
+                min_vector_score,
                 Some(emb),
                 Some(&mut cache),
             );
@@ -395,6 +429,7 @@ fn main() -> anyhow::Result<()> {
                 5,
                 true,
                 24,
+                min_vector_score,
                 Some(emb),
                 Some(&mut cache),
             );
@@ -405,13 +440,14 @@ fn main() -> anyhow::Result<()> {
         let raw = std::fs::read_to_string(&fpath)?;
         let fixture: BenchFixture = serde_json::from_str(&raw)?;
         let mut notes = Vec::new();
-        collect_markdown_notes(&vpath, &vpath, &mut notes);
+        collect_markdown_notes(&vpath, &vpath, max_notes, &mut notes);
         notes.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
         println!(
-            "--- brain-bench ({}, {} notes loaded read-only, {} cases) ---\n",
+            "--- brain-bench ({}, {} notes loaded read-only, {} cases, min_vector_score={:.2}) ---\n",
             fixture.vault,
             notes.len(),
-            fixture.cases.len()
+            fixture.cases.len(),
+            min_vector_score
         );
 
         let brain_max_chunks = 4usize;
@@ -424,6 +460,7 @@ fn main() -> anyhow::Result<()> {
             fixture.top_k,
             false,
             brain_max_chunks,
+            min_vector_score,
             None,
             None,
         );
@@ -436,6 +473,7 @@ fn main() -> anyhow::Result<()> {
             fixture.top_k,
             true,
             brain_max_chunks,
+            min_vector_score,
             None,
             None,
         );
@@ -445,12 +483,36 @@ fn main() -> anyhow::Result<()> {
             let cache_path = std::env::temp_dir().join("memorylink_brain_bench_cache_c4.json");
             let mut cache = VectorCache::load(&cache_path)
                 .unwrap_or_else(|| VectorCache::new(emb.model_id(), emb.dimension()));
+            // Adopt cache entries if model_id format was updated (same pinned AllMiniLML6V2Q weights)
+            if cache.model_id == "all-MiniLM-L6-v2-q" && emb.model_id().starts_with("all-MiniLM-L6-v2-q") {
+                cache.model_id = emb.model_id().to_string();
+            }
 
             let chunk_cfg = ml_search::chunker::ChunkConfig {
                 max_chunks_per_note: brain_max_chunks,
                 ..ml_search::chunker::ChunkConfig::default()
             };
             let chunks = ml_search::chunker::chunk_notes(&notes, &chunk_cfg);
+            // Reuse existing vectors indexed by (rel_path, content_hash) if chunk_id format changed
+            let by_hash: std::collections::HashMap<(String, String), Vec<f32>> = cache
+                .entries
+                .values()
+                .map(|e| ((e.rel_path.clone(), e.content_hash.clone()), e.vector.clone()))
+                .collect();
+            for ch in &chunks {
+                if !cache.entries.contains_key(&ch.chunk_id) {
+                    if let Some(vec) = by_hash.get(&(ch.rel_path.clone(), ch.content_hash.clone())) {
+                        cache.entries.insert(
+                            ch.chunk_id.clone(),
+                            ml_search::embed::CachedChunkVector {
+                                rel_path: ch.rel_path.clone(),
+                                content_hash: ch.content_hash.clone(),
+                                vector: vec.clone(),
+                            },
+                        );
+                    }
+                }
+            }
             let missing: Vec<_> = chunks
                 .iter()
                 .filter(|c| {
@@ -471,7 +533,7 @@ fn main() -> anyhow::Result<()> {
 
             let t0 = std::time::Instant::now();
             let mut done = 0usize;
-            for batch in missing.chunks(256) {
+            for batch in missing.chunks(batch_size) {
                 let texts: Vec<String> = batch.iter().map(|c| c.text.clone()).collect();
                 let vecs = emb.embed_batch(&texts)?;
                 for (ch, v) in batch.iter().zip(vecs.into_iter()) {
@@ -485,7 +547,7 @@ fn main() -> anyhow::Result<()> {
                     );
                 }
                 done += batch.len();
-                if done % 1024 == 0 || done == missing.len() {
+                if done % 256 == 0 || done == missing.len() {
                     let _ = cache.save(&cache_path);
                     eprintln!(
                         "[brain_bench] embedded {}/{} ({:.1}s)",
@@ -496,26 +558,31 @@ fn main() -> anyhow::Result<()> {
                 }
             }
 
-            run_suite(
-                "Brain: 3) BM25 + Graph + ONNX",
-                &notes,
-                &fixture.cases,
-                fixture.top_k,
-                false,
-                brain_max_chunks,
-                Some(emb),
-                Some(&mut cache),
-            );
-            run_suite(
-                "Brain: 4) BM25 + Graph + ONNX + Wiki (All Three)",
-                &notes,
-                &fixture.cases,
-                fixture.top_k,
-                true,
-                brain_max_chunks,
-                Some(emb),
-                Some(&mut cache),
-            );
+            // Run Modes 3 & 4 at both 0.25 and 0.35 (or specified score) sharing the same in-memory cache
+            for score_threshold in [0.25_f32, 0.35_f32] {
+                run_suite(
+                    &format!("Brain: 3) BM25 + Graph + ONNX (min_vector_score={:.2})", score_threshold),
+                    &notes,
+                    &fixture.cases,
+                    fixture.top_k,
+                    false,
+                    brain_max_chunks,
+                    score_threshold,
+                    Some(emb),
+                    Some(&mut cache),
+                );
+                run_suite(
+                    &format!("Brain: 4) BM25 + Graph + ONNX + Wiki (All Three, min_vector_score={:.2})", score_threshold),
+                    &notes,
+                    &fixture.cases,
+                    fixture.top_k,
+                    true,
+                    brain_max_chunks,
+                    score_threshold,
+                    Some(emb),
+                    Some(&mut cache),
+                );
+            }
         }
     }
 
