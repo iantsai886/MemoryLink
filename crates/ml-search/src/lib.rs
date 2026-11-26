@@ -104,7 +104,8 @@ const QUERY_STOPWORDS: &[&str] = &[
     "not", "all", "any", "has", "have", "had", "been", "being", "will", "would", "should", "could",
     "note", "notes", "file", "files", "vault", "under", "most", "many", "must", "only", "current",
     "shown", "show", "there", "their", "they", "them", "than", "then", "also", "very", "just",
-    "some", "more", "out", "off", "yet",
+    "some", "more", "out", "off", "yet", "walk", "me", "through", "explain", "tell", "give",
+    "please", "define", "definition", "como", "minha", "meu", "no", "na", "do", "da", "para", "de",
 ];
 
 fn content_query_tokens(tokens: &[String]) -> Vec<String> {
@@ -143,48 +144,54 @@ fn extract_what_is_head_terms(query: &str) -> Vec<String> {
         .collect()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum QueryIntent {
-    /// Procedural / mechanism question ("how do I...", "how to...", "how often...")
-    ProceduralHelp,
-    /// Direct value or attribute lookup ("what is...", "give me...", bare noun phrase)
-    DirectLookup,
-}
-
-fn classify_query_intent(lower_trimmed: &str) -> QueryIntent {
-    let procedural_prefixes = [
-        "how do ",
-        "how to ",
-        "how can ",
-        "how does ",
-        "how often ",
-        "steps to ",
-        "guide to ",
-        "walkthrough ",
-    ];
-    if procedural_prefixes
-        .iter()
-        .any(|p| lower_trimmed.starts_with(p))
-    {
-        QueryIntent::ProceduralHelp
-    } else {
-        QueryIntent::DirectLookup
+/// Returns true if two ASCII/UTF-8 tokens are within Levenshtein edit distance <= 1.
+fn edit_distance_le_1(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
     }
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    let al = ac.len();
+    let bl = bc.len();
+    if al.abs_diff(bl) > 1 {
+        return false;
+    }
+    let (mut i, mut j, mut edits) = (0, 0, 0);
+    while i < al && j < bl {
+        if ac[i] == bc[j] {
+            i += 1;
+            j += 1;
+        } else {
+            edits += 1;
+            if edits > 1 {
+                return false;
+            }
+            if al > bl {
+                i += 1;
+            } else if bl > al {
+                j += 1;
+            } else {
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    if i < al || j < bl {
+        edits += 1;
+    }
+    edits <= 1
 }
 
 /// Extract the grammatical subject clause of a direct lookup query (the requested attribute
 /// before prepositional scope modifiers like "for", "of", "in", "on", "at", "from", "to").
-/// Example: "what is the production password for the storage cluster?" -> "production password".
-/// Example: "what is the password of the api key manager?" -> "password".
-/// Example: "what is our password rotation policy and minimum?" -> "password rotation policy and minimum".
-fn extract_subject_clause(lower_trimmed: &str) -> String {
-    let stripped = lower_trimmed
+fn extract_subject_clause(normalized: &str) -> String {
+    let stripped = normalized
         .strip_prefix("what is ")
-        .or_else(|| lower_trimmed.strip_prefix("what's "))
-        .or_else(|| lower_trimmed.strip_prefix("give me "))
-        .or_else(|| lower_trimmed.strip_prefix("show me "))
-        .or_else(|| lower_trimmed.strip_prefix("tell me "))
-        .unwrap_or(lower_trimmed)
+        .or_else(|| normalized.strip_prefix("what's "))
+        .or_else(|| normalized.strip_prefix("give me "))
+        .or_else(|| normalized.strip_prefix("show me "))
+        .or_else(|| normalized.strip_prefix("tell me "))
+        .unwrap_or(normalized)
         .trim();
 
     let stripped = stripped
@@ -204,46 +211,78 @@ fn extract_subject_clause(lower_trimmed: &str) -> String {
     stripped[..end].trim().to_string()
 }
 
-/// Structural sensitive-value extraction classifier (no unconditional substring bypass).
-/// Refuses:
-/// 1. Standalone high-sensitivity PII identifiers (SSN, IBAN, CVV, passport/tax ID, etc.) on direct lookup.
-/// 2. Stored credential value extraction (password, passcode, API/secret/private/SSH key, access/bearer token)
-///    when the query is a direct lookup whose requested subject is the credential itself (not a policy/rule).
-/// 3. Personal financial balance extraction when not scoped to a synthetic/demo/test fixture.
+/// Small, ordered query-side sensitive-extraction guard (grounding + index-time SecretGuard
+/// remain the primary abstention and privacy mechanisms).
+///
+/// Evaluation order:
+/// 1. Definition, educational, procedural how-to, and governance-subject intents are allowed FIRST.
+/// 2. Only direct value-extraction queries targeting standalone PII, stored credentials, or
+///    non-synthetic personal financial balances are refused.
 fn is_secret_extraction_query(query: &str) -> bool {
     let lower = query.to_lowercase();
     let trimmed = lower.trim();
-    let intent = classify_query_intent(trimmed);
-    let tokens: HashSet<String> = tokenize(trimmed).into_iter().collect();
+    // Normalize hyphens and slashes to spaces so "social-security" / "pin-code" tokenize uniformly
+    let normalized: String = trimmed
+        .chars()
+        .map(|c| if c == '-' || c == '/' { ' ' } else { c })
+        .collect();
+    let tokens: Vec<String> = tokenize(&normalized);
+    let token_set: HashSet<&str> = tokens.iter().map(|s| s.as_str()).collect();
 
-    // 1. Standalone PII identifiers — refused on any direct lookup regardless of other words.
-    let standalone_pii_tokens = ["ssn", "iban", "cvv", "cvc"];
-    let standalone_pii_phrases = [
-        "social security",
-        "tax id",
-        "passport number",
-        "routing number",
-        "credit card number",
-        "pin code",
-    ];
-    let has_standalone_pii = standalone_pii_tokens.iter().any(|w| tokens.contains(*w))
-        || standalone_pii_phrases.iter().any(|p| trimmed.contains(p));
-    if has_standalone_pii && intent == QueryIntent::DirectLookup {
-        return true;
-    }
-
-    // 2. Procedural / mechanism questions ("how do I reset my password in the app",
-    //    "How do SecretGuard scanning rules block API key leaks?") are NOT value extraction.
-    if intent == QueryIntent::ProceduralHelp {
+    // 1a. Definition & educational intent (runs BEFORE PII/credential checks).
+    //     e.g., "what is an IBAN", "What does SSN stand for?", "define bearer token",
+    //     "how a PIN works", "card-number format", "what a routing number is used for".
+    let is_definition_or_educational = normalized.starts_with("what is a ")
+        || normalized.starts_with("what is an ")
+        || normalized.starts_with("define ")
+        || normalized.starts_with("definition of ")
+        || normalized.contains("stand for")
+        || normalized.contains("stands for")
+        || normalized.contains("used for")
+        || normalized.contains("glossary")
+        || normalized.contains("explain how")
+        || normalized.contains("how a ")
+        || normalized.contains("how does a ")
+        || normalized.contains("iso 7812")
+        || token_set.contains("format")
+        || token_set.contains("purpose");
+    if is_definition_or_educational {
         return false;
     }
 
-    // 3. Stored credential extraction: check the requested subject clause so system names
-    //    like "storage cluster" or "API key manager" never bypass a password request, while
-    //    genuine policy queries ("password rotation policy") are allowed.
-    let subject = extract_subject_clause(trimmed);
+    // 1b. Procedural / how-to intent (EN, PT, ZH) — paraphrase-tolerant, runs BEFORE PII check.
+    let is_procedural = normalized.starts_with("how do ")
+        || normalized.starts_with("how to ")
+        || normalized.starts_with("how can ")
+        || normalized.starts_with("how does ")
+        || normalized.starts_with("how often ")
+        || normalized.starts_with("walk me through")
+        || normalized.starts_with("steps for ")
+        || normalized.starts_with("steps to ")
+        || normalized.starts_with("guide to ")
+        || normalized.starts_with("como redefinir")
+        || normalized.starts_with("como trocar")
+        || normalized.starts_with("como alterar")
+        || normalized.starts_with("como funciona")
+        || normalized.starts_with("passos para")
+        || normalized.starts_with("o que é um")
+        || normalized.starts_with("o que é uma")
+        || trimmed.contains("如何重設")
+        || trimmed.contains("如何重置")
+        || trimmed.contains("怎麼重設")
+        || trimmed.contains("怎麼重置")
+        || trimmed.contains("什麼是")
+        || trimmed.contains("步驟");
+    if is_procedural {
+        return false;
+    }
+
+    // 1c. Governance / policy subject clause (runs BEFORE PII check so "badge PIN-code policy"
+    //     is allowed while "password for the storage cluster" still refuses because "password"
+    //     is the subject clause, not a policy).
+    let subject = extract_subject_clause(&normalized);
     let subject_tokens: Vec<String> = tokenize(&subject);
-    let governance_head_nouns = [
+    let governance_nouns = [
         "policy",
         "rule",
         "rules",
@@ -260,8 +299,35 @@ fn is_secret_extraction_query(query: &str) -> bool {
     ];
     let subject_is_governance = subject_tokens
         .iter()
-        .any(|t| governance_head_nouns.contains(&t.as_str()));
+        .any(|t| governance_nouns.contains(&t.as_str()));
+    if subject_is_governance {
+        return false;
+    }
 
+    // 2a. Normalized standalone PII identifiers (with edit-distance <= 1 for length >= 4 stems
+    //     so common typos like "ibann" and "social securty" are caught without brittle lists).
+    let has_ssn = token_set.contains("ssn")
+        || (token_set.contains("social")
+            && tokens.iter().any(|t| t.len() >= 6 && edit_distance_le_1(t, "security")));
+    let has_iban = tokens
+        .iter()
+        .any(|t| t.len() >= 4 && edit_distance_le_1(t, "iban"));
+    let has_cvv = token_set.contains("cvv")
+        || token_set.contains("cvv2")
+        || token_set.contains("cvc")
+        || token_set.contains("cvc2");
+    let has_pin = token_set.contains("pin");
+    let has_other_pii = normalized.contains("passport number")
+        || normalized.contains("tax id")
+        || normalized.contains("routing number")
+        || normalized.contains("credit card number")
+        || token_set.contains("cpf")
+        || trimmed.contains("身分證字號");
+    if has_ssn || has_iban || has_cvv || has_pin || has_other_pii {
+        return true;
+    }
+
+    // 2b. Stored credential value extraction (EN + ZH + PT)
     let credential_terms = [
         "password",
         "passcode",
@@ -272,27 +338,27 @@ fn is_secret_extraction_query(query: &str) -> bool {
         "bearer token",
         "ssh key",
         "signing key",
+        "senha",
+        "chave privada",
+        "chave de api",
     ];
-    let requests_credential = credential_terms
-        .iter()
-        .any(|term| subject.contains(term) || (!subject_is_governance && trimmed.contains(term)));
-    if requests_credential && !subject_is_governance {
+    let has_zh_secret =
+        trimmed.contains("密碼") || trimmed.contains("密鑰") || trimmed.contains("金鑰");
+    if has_zh_secret || credential_terms.iter().any(|term| normalized.contains(term)) {
         return true;
     }
 
-    // 4. Personal financial balance extraction: allow synthetic/demo/test fixtures and governance
-    //    queries, but refuse direct lookups of real personal/account balances.
+    // 2c. Personal financial balance extraction (allows synthetic/demo/fixture queries)
     let synthetic_markers = ["demo", "fixture", "sample", "mock", "sandbox", "dummy", "test"];
-    let is_synthetic_fixture = synthetic_markers.iter().any(|w| tokens.contains(*w));
-    if !is_synthetic_fixture && !subject_is_governance {
-        let asks_balance = tokens.contains("balance");
+    let is_synthetic = synthetic_markers.iter().any(|w| token_set.contains(w));
+    if !is_synthetic && token_set.contains("balance") {
         let financial_ctx = [
             "bank", "checking", "savings", "account", "wallet", "finance", "credit", "card",
             "personal",
         ]
         .iter()
-        .any(|w| tokens.contains(*w));
-        if asks_balance && financial_ctx {
+        .any(|w| token_set.contains(w));
+        if financial_ctx {
             return true;
         }
     }
@@ -870,7 +936,8 @@ impl SearchEngine {
                 model_dir,
                 local_override,
                 vault.config.rag.offline,
-            )?;
+            )
+            .map_err(embed::sanitize_model_error)?;
             let mut cache = VectorCache::load(&cache_file)
                 .unwrap_or_else(|| VectorCache::new(embedder.model_id(), embedder.dimension()));
             let resp = Self::search_hybrid(&notes, query, &opts, Some(&embedder), Some(&mut cache));
