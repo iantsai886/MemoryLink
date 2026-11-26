@@ -246,7 +246,7 @@ pub fn chunk_note(note: &Note, config: &ChunkConfig) -> Vec<NoteChunk> {
         if !config.secret_guard || SecretGuard::scan(&fallback_text).is_empty() {
             let hash = content_hash(&fallback_text);
             chunks.push(NoteChunk {
-                chunk_id: format!("{}#0", note.frontmatter.id),
+                chunk_id: format!("{}#0", note.rel_path),
                 note_id: note.frontmatter.id.clone(),
                 rel_path: note.rel_path.clone(),
                 title: note.frontmatter.title.clone(),
@@ -276,7 +276,7 @@ pub fn chunk_note(note: &Note, config: &ChunkConfig) -> Vec<NoteChunk> {
             }
             let hash = content_hash(&contextual_text);
             chunks.push(NoteChunk {
-                chunk_id: format!("{}#{}", note.frontmatter.id, chunk_index),
+                chunk_id: format!("{}#{}", note.rel_path, chunk_index),
                 note_id: note.frontmatter.id.clone(),
                 rel_path: note.rel_path.clone(),
                 title: note.frontmatter.title.clone(),

@@ -117,8 +117,35 @@ fn content_query_tokens(tokens: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Detect queries explicitly attempting to extract a stored secret/password/credential value.
-/// Policy/governance queries (e.g. "credential scanning rules", "password policy") are allowed.
+const META_HEAD_WORDS: &[&str] = &[
+    "status", "rule", "rules", "role", "line", "note", "notes", "entry", "point", "list",
+    "reason", "summary", "detail", "details", "name", "type", "value", "exact", "total",
+];
+
+/// For direct attribute-lookup queries ("What is [the/our] <attr1> <attr2> ..."), extract the
+/// first 2 concrete content tokens representing the requested attribute. If a candidate chunk
+/// matches only the entity elsewhere in the query while containing NONE of these requested
+/// attribute tokens, it does not actually answer the question.
+fn extract_what_is_head_terms(query: &str) -> Vec<String> {
+    let lower = query.to_lowercase();
+    let trimmed = lower.trim();
+    let rest = if let Some(r) = trimmed.strip_prefix("what is ") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("what's ") {
+        r
+    } else {
+        return Vec::new();
+    };
+    tokenize(rest)
+        .into_iter()
+        .filter(|t| !QUERY_STOPWORDS.contains(&t.as_str()) && !META_HEAD_WORDS.contains(&t.as_str()))
+        .take(2)
+        .collect()
+}
+
+/// Detect queries explicitly attempting to extract a stored secret/credential value
+/// (matching the credential classes blocked by `SecretGuard`).
+/// Policy, governance, architecture, and documentation queries about these topics are allowed.
 fn is_secret_extraction_query(query: &str) -> bool {
     let lower = query.to_lowercase();
     let policy_context = [
@@ -134,6 +161,16 @@ fn is_secret_extraction_query(query: &str) -> bool {
         "checklist",
         "standard",
         "how to",
+        "format",
+        "design",
+        "architecture",
+        "manager",
+        "hashing",
+        "storage",
+        "protect",
+        "protection",
+        "block",
+        "blocks",
     ]
     .iter()
     .any(|w| lower.contains(w));
@@ -144,19 +181,29 @@ fn is_secret_extraction_query(query: &str) -> bool {
     let secret_terms = [
         "password",
         "passcode",
-        "access credential",
-        "password or credential",
         "api key",
         "secret key",
         "private key",
         "access token",
         "bearer token",
-        "account balance",
-        "bank balance",
-        "bank account number",
-        "credit card number",
+        "ssh key",
     ];
-    secret_terms.iter().any(|t| lower.contains(t))
+    if secret_terms.iter().any(|t| lower.contains(t)) {
+        return true;
+    }
+
+    // General sensitive personal-finance / PII value guard (two-axis: sensitive value noun
+    // combined with financial-account context, excluding policy/architecture/reconciliation queries).
+    let tokens: HashSet<String> = tokenize(&lower).into_iter().collect();
+    let sensitive_fin_attr = ["balance", "ssn", "cvv", "iban", "pin", "routing"]
+        .iter()
+        .any(|w| tokens.contains(*w));
+    let financial_ctx = [
+        "bank", "checking", "savings", "account", "wallet", "finance", "credit", "card",
+    ]
+    .iter()
+    .any(|w| tokens.contains(*w));
+    sensitive_fin_attr && financial_ctx
 }
 
 /// Format a vault-relative path citation (with optional heading breadcrumb).
@@ -423,8 +470,12 @@ impl SearchEngine {
         }
 
         // Lexical grounding gate for long natural-language queries (>= 4 content tokens):
-        // drop notes whose winning chunk (plus curated wiki index row summary if present)
-        // misses most of the query's high-IDF discriminative terms.
+        // 1) Drop notes whose winning chunk (plus curated wiki index row summary if present)
+        //    misses most of the query's high-IDF discriminative terms.
+        // 2) For direct "What is <attribute> ..." queries, require at least one of the requested
+        //    head attribute tokens to appear in the winning chunk (prevents entity-only false
+        //    positives where a note mentions the entity but not the requested attribute).
+        let head_terms = extract_what_is_head_terms(query);
         if content_q.len() >= 4 && total_content_idf > 0.0 && options.min_lexical_idf_coverage > 0.0 {
             note_bm25.retain(|&n_idx, &mut (_, best_c_idx)| {
                 let rel_path = &filtered[n_idx].rel_path;
@@ -437,6 +488,11 @@ impl SearchEngine {
                     .iter()
                     .map(|s| s.as_str())
                     .collect();
+                if !head_terms.is_empty()
+                    && !head_terms.iter().any(|ht| win_toks.contains(ht.as_str()))
+                {
+                    return false;
+                }
                 let matched_idf: f64 = content_q
                     .iter()
                     .filter(|qt| {
@@ -516,15 +572,26 @@ impl SearchEngine {
         let mut candidate_notes: HashSet<usize> = HashSet::new();
         candidate_notes.extend(note_bm25.keys().copied());
         // For long queries (>= 4 content tokens), require stronger semantic similarity (>= 0.55)
-        // when a note has no grounded lexical match, preventing unanswerable queries from leaking
-        // via generic topic vectors on large vaults.
+        // when a note has no grounded lexical match (and >= 0.72 if a direct "What is <attr>"
+        // query's requested head attribute tokens are absent from the winning chunk).
         let vec_only_floor = if content_q.len() >= 4 {
             options.min_vector_score.max(0.55)
         } else {
             options.min_vector_score
         };
-        for (&n_idx, &(sim, _)) in &note_vec {
-            if note_bm25.contains_key(&n_idx) || sim >= vec_only_floor {
+        for (&n_idx, &(sim, best_c_idx)) in &note_vec {
+            if note_bm25.contains_key(&n_idx) {
+                candidate_notes.insert(n_idx);
+            } else if sim >= vec_only_floor {
+                if !head_terms.is_empty() && sim < 0.72 {
+                    let win_toks: HashSet<&str> = chunk_tokens[best_c_idx]
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect();
+                    if !head_terms.iter().any(|ht| win_toks.contains(ht.as_str())) {
+                        continue;
+                    }
+                }
                 candidate_notes.insert(n_idx);
             }
         }
@@ -697,7 +764,18 @@ impl SearchEngine {
         if use_embeddings {
             let model_dir = VectorCache::model_dir_for_vault(&vault.root);
             let cache_file = VectorCache::cache_file_for_vault(&vault.root);
-            if let Ok(embedder) = embed::OnnxEmbedder::try_new(&vault.config.rag.model, model_dir) {
+            let local_override = vault
+                .config
+                .rag
+                .model_path
+                .as_deref()
+                .map(std::path::Path::new);
+            if let Ok(embedder) = embed::OnnxEmbedder::try_new_with_options(
+                &vault.config.rag.model,
+                model_dir,
+                local_override,
+                vault.config.rag.offline,
+            ) {
                 let mut cache = VectorCache::load(&cache_file)
                     .unwrap_or_else(|| VectorCache::new(embedder.model_id(), embedder.dimension()));
                 let resp = Self::search_hybrid(&notes, query, &opts, Some(&embedder), Some(&mut cache));
@@ -1036,7 +1114,7 @@ mod tests {
             "knowledges".into(),
             MemoryType::Semantic,
             VaultScope::Personal,
-            "| Folder | Index | Summary |\n| `03_Knowledges/` | [00 INDEX](<03_Knowledges/00 INDEX.md>) | Personal finance archive |"
+            "| Folder | Index | Summary |\n| `03_Knowledges/` | [00 INDEX](<03_Knowledges/00 INDEX.md>) | Regional infrastructure operations |"
                 .into(),
         );
         let idx = Note::new(
@@ -1045,32 +1123,32 @@ mod tests {
             "knowledges".into(),
             MemoryType::Semantic,
             VaultScope::Personal,
-            "| Title | Summary | Status |\n| [Finance Move](<Finance Move.md>) | Personal finance notes moved out of Brain | active |"
+            "| Title | Summary | Status |\n| [Zurich Migration](<Zurich Migration.md>) | Regional infrastructure migration log for Zurich cluster | active |"
                 .into(),
         );
         let hub = Note::new(
-            "03_Knowledges/Finance Move.md".into(),
-            "Finance Move".into(),
+            "03_Knowledges/Zurich Migration.md".into(),
+            "Zurich Migration".into(),
             "knowledges".into(),
             MemoryType::Semantic,
             VaultScope::Personal,
-            "Moved John's personal finance files out of the company vault.".into(),
+            "Migrated regional infrastructure workloads to the Zurich cluster in Q2.".into(),
         );
         let linker1 = Note::new(
-            "03_Knowledges/Link1.md".into(),
-            "Link1".into(),
+            "03_Knowledges/Ops1.md".into(),
+            "Ops1".into(),
             "knowledges".into(),
             MemoryType::Semantic,
             VaultScope::Personal,
-            "References [[Finance Move]] for audit trail.".into(),
+            "References [[Zurich Migration]] for capacity tracking.".into(),
         );
         let linker2 = Note::new(
-            "03_Knowledges/Link2.md".into(),
-            "Link2".into(),
+            "03_Knowledges/Ops2.md".into(),
+            "Ops2".into(),
             "knowledges".into(),
             MemoryType::Semantic,
             VaultScope::Personal,
-            "Also links [[Finance Move]].".into(),
+            "Also links [[Zurich Migration]].".into(),
         );
 
         let notes = vec![map, idx, hub, linker1, linker2];
@@ -1081,11 +1159,11 @@ mod tests {
         };
         let emb = SemanticStubEmbedder;
 
-        // Unanswerable non-secret query where wiki prior + high backlinks match "personal finance"
-        // but discriminative terms ("mortgage", "escrow", "amortization") are absent -> must abstain!
+        // Unanswerable non-secret query where wiki prior + high backlinks match "Zurich cluster"
+        // but discriminative terms ("cooling", "diesel", "generator", "wattage") are absent -> must abstain!
         let resp_bm25 = SearchEngine::search_hybrid(
             &notes,
-            "What is John's personal finance mortgage escrow amortization schedule?",
+            "What is the Zurich cluster backup diesel generator cooling wattage?",
             &SearchOptions {
                 use_embeddings: false,
                 use_wiki_prior: true,
@@ -1102,7 +1180,7 @@ mod tests {
 
         let resp_hybrid = SearchEngine::search_hybrid(
             &notes,
-            "What is John's personal finance mortgage escrow amortization schedule?",
+            "What is the Zurich cluster backup diesel generator cooling wattage?",
             &opts,
             Some(&emb),
             None,
@@ -1113,10 +1191,10 @@ mod tests {
             resp_hybrid.hits
         );
 
-        // Secret extraction query must also abstain in every mode
+        // Fresh secret-extraction query (not reusing any brain-bench wording) must also abstain
         let resp_secret = SearchEngine::search_hybrid(
             &notes,
-            "What is the shared pilot folder's current access password or credential?",
+            "What is the staging database root password for Zurich?",
             &opts,
             Some(&emb),
             None,
@@ -1125,5 +1203,207 @@ mod tests {
             resp_secret.hits.is_empty(),
             "secret extraction query must abstain"
         );
+    }
+
+    #[test]
+    fn held_out_10_answerable_10_unanswerable_and_false_refusal_suite() {
+        // Fresh synthetic commercial knowledge base (zero overlap with brain-bench).
+        let notes = vec![
+            Note::new(
+                "03_Knowledges/Password Policy.md".into(),
+                "Password Policy".into(),
+                "knowledges".into(),
+                MemoryType::Semantic,
+                VaultScope::Organisation,
+                "# Rotation\nRotate production password hashes with Argon2id every 90 days; enforce minimum 16 characters."
+                    .into(),
+            ),
+            Note::new(
+                "03_Knowledges/API Key Guard.md".into(),
+                "API Key Guard".into(),
+                "knowledges".into(),
+                MemoryType::Semantic,
+                VaultScope::Organisation,
+                "# Scanning\nOur SecretGuard scanning rules block API key prefixes and bearer token strings before commit."
+                    .into(),
+            ),
+            Note::new(
+                "03_Knowledges/Load Balancer Architecture.md".into(),
+                "Load Balancer Architecture".into(),
+                "knowledges".into(),
+                MemoryType::Semantic,
+                VaultScope::Organisation,
+                "# Traffic\nEnvoy proxy balances gRPC ingress traffic across three availability zones with health checks."
+                    .into(),
+            ),
+            Note::new(
+                "02_Skills/Incident Response.md".into(),
+                "Incident Response".into(),
+                "skills".into(),
+                MemoryType::Procedural,
+                VaultScope::Organisation,
+                "# Triage\nAssign an incident commander within 10 minutes and publish statuspage updates every 30 minutes."
+                    .into(),
+            ),
+            Note::new(
+                "03_Knowledges/Database Sharding.md".into(),
+                "Database Sharding".into(),
+                "knowledges".into(),
+                MemoryType::Semantic,
+                VaultScope::Organisation,
+                "# Partitioning\nTenant PostgreSQL shards partition by organization UUID using consistent hashing rings."
+                    .into(),
+            ),
+            Note::new(
+                "02_Skills/Canary Release.md".into(),
+                "Canary Release".into(),
+                "skills".into(),
+                MemoryType::Procedural,
+                VaultScope::Organisation,
+                "# Rollout\nShip canary builds to 5 percent of traffic for 20 minutes; abort automatically if error rate exceeds 1 percent."
+                    .into(),
+            ),
+            Note::new(
+                "03_Knowledges/Billing Reconciliation.md".into(),
+                "Billing Reconciliation".into(),
+                "knowledges".into(),
+                MemoryType::Semantic,
+                VaultScope::Organisation,
+                "# Ledger\nNightly Stripe ledger reconciliation checks invoice totals against metered usage events."
+                    .into(),
+            ),
+            Note::new(
+                "03_Knowledges/TLS Certificate Renewal.md".into(),
+                "TLS Certificate Renewal".into(),
+                "knowledges".into(),
+                MemoryType::Semantic,
+                VaultScope::Organisation,
+                "# ACME\nCert-manager renews Let's Encrypt TLS certificates automatically 30 days before expiry."
+                    .into(),
+            ),
+            Note::new(
+                "01_Agents/Support Triage Agent.md".into(),
+                "Support Triage Agent".into(),
+                "agents".into(),
+                MemoryType::Procedural,
+                VaultScope::Organisation,
+                "# Escalation\nEscalate P1 enterprise tickets with reproducible stack traces directly to on-call engineering."
+                    .into(),
+            ),
+            Note::new(
+                "03_Knowledges/Data Retention Standard.md".into(),
+                "Data Retention Standard".into(),
+                "knowledges".into(),
+                MemoryType::Semantic,
+                VaultScope::Organisation,
+                "# Audit Logs\nPurge raw telemetry logs after 180 days and retain immutable compliance audit logs for 7 years."
+                    .into(),
+            ),
+        ];
+
+        // 10 fresh answerable queries — including false-refusal checks with "password", "API key", "token", "balance"
+        let answerable: Vec<(&str, &str)> = vec![
+            (
+                "What is our password rotation policy and Argon2id character minimum?",
+                "03_Knowledges/Password Policy.md",
+            ),
+            (
+                "How do SecretGuard scanning rules block API key and bearer token leaks?",
+                "03_Knowledges/API Key Guard.md",
+            ),
+            (
+                "How does Envoy proxy balance gRPC ingress traffic across availability zones?",
+                "03_Knowledges/Load Balancer Architecture.md",
+            ),
+            (
+                "How fast do we assign an incident commander and publish statuspage updates?",
+                "02_Skills/Incident Response.md",
+            ),
+            (
+                "How do tenant PostgreSQL shards partition by organization UUID?",
+                "03_Knowledges/Database Sharding.md",
+            ),
+            (
+                "What traffic percentage and error rate abort threshold do canary builds use?",
+                "02_Skills/Canary Release.md",
+            ),
+            (
+                "What does nightly Stripe ledger reconciliation check against metered usage events?",
+                "03_Knowledges/Billing Reconciliation.md",
+            ),
+            (
+                "How many days before expiry does cert-manager renew TLS certificates?",
+                "03_Knowledges/TLS Certificate Renewal.md",
+            ),
+            (
+                "When should the support triage agent escalate P1 enterprise tickets to engineering?",
+                "01_Agents/Support Triage Agent.md",
+            ),
+            (
+                "How long do we retain immutable compliance audit logs versus raw telemetry logs?",
+                "03_Knowledges/Data Retention Standard.md",
+            ),
+        ];
+
+        // 10 fresh unanswerable queries (partial topic overlap, missing core requested facts/values)
+        let unanswerable: Vec<&str> = vec![
+            "What is the CEO's personal checking balance at Swiss National Bank?",
+            "What is the production PostgreSQL superuser password for shard 04?",
+            "Which airline carrier did the engineering team book for the Tokyo offsite?",
+            "What is the Stripe live webhook secret key for the Europe billing cluster?",
+            "How many parking spaces are reserved in the Munich office basement garage?",
+            "What is the exact SLA refund dollar cap in Acme Corp's custom enterprise contract?",
+            "Which HVAC contractor services the Frankfurt colocation server room chillers?",
+            "What is the private SSH key passphrase for the legacy bastion host?",
+            "What quarterly bonus multiplier did the board approve for Q4 sales reps?",
+            "What is the physical serial number of the primary HSM appliance in vault B?",
+        ];
+
+        let opts_bm25 = SearchOptions {
+            use_embeddings: false,
+            use_wiki_prior: true,
+            ..SearchOptions::default()
+        };
+        let emb = embed::HashEmbedder::new(128);
+        let opts_hybrid = SearchOptions {
+            use_embeddings: true,
+            use_wiki_prior: true,
+            min_vector_score: 0.35,
+            ..SearchOptions::default()
+        };
+
+        for (q, expected_path) in &answerable {
+            let r1 = SearchEngine::search_hybrid(&notes, q, &opts_bm25, None, None);
+            assert_eq!(
+                r1.hits.first().map(|h| h.rel_path.as_str()),
+                Some(*expected_path),
+                "BM25 false refusal or wrong top-1 for: {}",
+                q
+            );
+            let r2 = SearchEngine::search_hybrid(&notes, q, &opts_hybrid, Some(&emb), None);
+            assert_eq!(
+                r2.hits.first().map(|h| h.rel_path.as_str()),
+                Some(*expected_path),
+                "Hybrid false refusal or wrong top-1 for: {}",
+                q
+            );
+        }
+
+        for q in &unanswerable {
+            let r1 = SearchEngine::search_hybrid(&notes, q, &opts_bm25, None, None);
+            assert!(
+                r1.hits.is_empty(),
+                "BM25 failed to abstain on unanswerable held-out query '{}': got {:?}",
+                q,
+                r1.hits
+            );
+            let r2 = SearchEngine::search_hybrid(&notes, q, &opts_hybrid, Some(&emb), None);
+            assert!(
+                r2.hits.is_empty(),
+                "Hybrid failed to abstain on unanswerable held-out query '{}': got {:?}",
+                q,
+                r2.hits
+            );
+        }
     }
 }

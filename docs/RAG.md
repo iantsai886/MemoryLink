@@ -1,6 +1,6 @@
 # MemoryLink Local Hybrid RAG
 
-MemoryLink includes a **100% local, zero-cloud Hybrid RAG engine** (`crates/ml-search`) that combines Markdown chunking, local ONNX embeddings, BM25 lexical ranking, knowledge-graph authority, an optional wiki-layer prior, and reliable vault-relative path citations.
+MemoryLink includes a **100% local, zero-cloud Hybrid RAG engine** (`crates/ml-search`) that combines Markdown chunking, pinned local ONNX embeddings with SHA-256 verification, BM25 lexical ranking, knowledge-graph authority, an optional wiki-layer prior, and reliable vault-relative path citations.
 
 No note content is ever sent to a cloud embedding API.
 
@@ -10,24 +10,36 @@ No note content is ever sent to a cloud embedding API.
    - Notes are split by Markdown headings (`#`–`######`) while ignoring headings inside fenced code blocks (` ``` ` / `~~~`).
    - Each chunk preserves its vault-relative path (`rel_path`), heading breadcrumb (e.g. `Architecture > Search Engine`), and anchor slug.
    - Sections longer than `max_chunk_chars` (default `1000` characters) are split on line/word boundaries with `overlap_chars` (default `120`) overlap.
-   - **SecretGuard protection:** Any chunk matching a credential pattern in `SecretGuard` is skipped before indexing, embedding, or citation.
+   - A default `max_chunks_per_note = 24` cap prevents multi-hundred-kilobyte auto-generated logs or dump files from dominating CPU embedding time.
+   - **SecretGuard & raw-inbox protection:** Notes inside `00_Wiki_Raw/` and notes/chunks matching `SecretGuard` credential patterns are excluded before chunking, vector caching, scoring, or citation.
 
-2. **Local ONNX Embeddings & Persistent Cache**
-   - Default model: **`all-MiniLM-L6-v2-q`** (quantized int8, 384 dimensions, Apache-2.0), executed locally via ONNX Runtime (`fastembed` / `ort`) on Windows, macOS, and Linux.
-   - Supported models in `.memorylink/config.toml`: `all-MiniLM-L6-v2-q` (default), `all-MiniLM-L6-v2`, `bge-small-en-v1.5-q`, `bge-small-en-v1.5`.
-   - Model files are downloaded once (free public weights, no API key) and cached under `<vault>/.memorylink/models/`.
+2. **Pinned Local ONNX Embeddings, SHA-256 Verification & Offline Mode**
+   - Default model: **`all-MiniLM-L6-v2-q`** (`Xenova/all-MiniLM-L6-v2`, quantized int8, 384 dimensions, Apache-2.0), pinned to immutable Hugging Face revision **`751bff37182d3f1213fa05d7196b954e230abad9`**.
+   - On every load, MemoryLink verifies the SHA-256 digest of both `onnx/model_quantized.onnx` (`afdb6f1a0e45b715d0bb9b11772f032c399babd23bfc31fed1c170afc848bdb1`) and `tokenizer.json` (`da0e79933b9ed51798a3ae27893d3c5fa4a201126cef75586296df9b4d2c62a0`) before initializing ONNX Runtime. Tampered or corrupted files are rejected.
+   - Model files are cached locally under `<vault>/.memorylink/models/models--Xenova--all-MiniLM-L6-v2/snapshots/751bff37182d3f1213fa05d7196b954e230abad9/`.
+   - **Offline / Bundled Local Path:** Set `model_path = "/path/to/snapshot"` and/or `offline = true` under `[rag]` in `.memorylink/config.toml` to load strictly from local disk with zero network calls.
    - Chunk vectors are cached in `<vault>/.memorylink/embeddings/index.json` keyed by `(model_id, chunk_id, content_hash)` so unchanged chunks are never re-embedded.
-   - **Graceful offline fallback:** If embeddings are disabled or the model is not yet downloaded while offline, MemoryLink automatically falls back to BM25 + graph authority (+ wiki-layer prior).
+   - **Graceful offline fallback:** If embeddings are disabled or the local model is absent in offline mode, MemoryLink automatically falls back to BM25 + graph authority (+ wiki-layer prior).
 
-3. **Hybrid Fusion (BM25 + Vector + Graph)**
+3. **Hybrid Fusion (BM25 + Vector + Graph) & Abstention Thresholds**
    - **Lexical signal:** Chunk-level BM25 (`k1 = 1.5`, `b = 0.75`) with title, tag, alias, and heading boosts.
-   - **Semantic signal:** Cosine similarity between the query vector and chunk vectors, filtered by a relevance floor to avoid noisy matches on unrelated queries.
+   - **Semantic signal:** Cosine similarity between the query vector and chunk vectors, filtered by `min_vector_score`.
    - **Graph authority:** Incoming `[[wikilink]]` backlink count and PageRank `hub_score` from `ml-graph`.
-   - **Fusion rule:** Weighted Reciprocal Rank Fusion (RRF, `k = 60`) over BM25 and vector ranks, plus bounded graph authority and wiki-layer boosts. Notes with `status: superseded` are penalized (`× 0.35`) so current decisions outrank outdated ones.
+   - **Fusion rule:** Weighted Reciprocal Rank Fusion (RRF, `k = 60`) over BM25 and vector ranks, plus bounded graph authority and wiki-layer boosts. Retired notes (`status: superseded`, `archived`, `superseded_by`, or `SUPERSEDED`/`BACKUP ` titles) are penalized (`× 0.25`).
+   - **Strict grounding invariant:** Wiki-layer prior and graph authority are **re-ranking signals only** and can never promote an ungrounded note into results.
+
+### Retrieval & Abstention Thresholds
+
+| Parameter | Default | Engineering Rationale |
+|---|---|---|
+| `min_lexical_idf_coverage` | `0.48` | Applied to long natural-language queries (≥ 4 non-stopword content tokens). Requires the winning chunk (plus its curated wiki-index row if present) to cover at least 48% of the query's total IDF weight, filtering out partial-overlap noise where only common entity words match while high-IDF discriminative terms are absent. |
+| `min_vector_score` | `0.35` | Minimum cosine similarity for a chunk vector to participate in hybrid RRF ranking. Chosen over `0.25` to eliminate low-similarity background noise in multi-thousand-note vaults while preserving semantic recall. |
+| Long-query vector-only floor | `0.55` (and `0.72` if requested head attribute tokens are absent) | When a long query (≥ 4 content tokens) has no lexically grounded match, requiring ≥ `0.55` cosine similarity prevents generic topic-level embeddings from turning unanswerable queries into false hits. For direct `"What is <attribute> ..."` queries, if none of the requested head attribute tokens appear in the chunk, a stricter `0.72` semantic bar applies. |
+| Secret-extraction guard | Enabled when `secret_guard = true` | Abstains on queries explicitly asking to extract stored credentials (`password`, `passcode`, `api key`, `secret key`, `private key`, `access token`, `bearer token`, `ssh key`) while allowing policy, architecture, rotation, and scanning questions. |
 
 4. **Optional Wiki-Layer Prior**
-   - **Native MemoryLink vaults:** Uses `00_MemoryLink_Home.md`, folder-level `README.md` / `00_INDEX.md`, and notes tagged `moc` or `index` as routing maps (excluding `00_Wiki_Raw/` raw inbox files).
-   - **MAP / INDEX vaults (optional, additive):** If a vault uses a root `00 MAP.md` and per-folder `00 INDEX.md` tables, MemoryLink automatically uses them as a first-stage routing prior without requiring any folder renaming.
+   - **Native MemoryLink vaults:** Uses `00_MemoryLink_Home.md`, folder-level `README.md` / `00_INDEX.md`, and notes tagged `moc` or `index` as routing maps (excluding `00_Wiki_Raw/`).
+   - **MAP / INDEX vaults (optional, additive):** If a vault uses a root `00 MAP.md` and per-folder `00 INDEX.md` tables, MemoryLink automatically uses them as a first-stage routing prior without requiring folder renaming.
    - If no wiki/map notes are present, responses report `"wiki_layer_present": false` and hybrid search runs normally.
 
 5. **Path Citations**
@@ -42,6 +54,9 @@ In `<vault>/.memorylink/config.toml`:
 [rag]
 enabled = true
 model = "all-MiniLM-L6-v2-q"
+# Optional: point to a local/bundled model snapshot directory for air-gapped offline use
+# model_path = "/path/to/751bff37182d3f1213fa05d7196b954e230abad9"
+offline = false
 use_wiki_prior = true
 max_chunk_chars = 1000
 overlap_chars = 120
