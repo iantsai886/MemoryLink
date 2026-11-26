@@ -855,11 +855,14 @@ mod tests {
              secret: CANARY_HTTP_YAML_1122\n\
              {\"user\":\"bob\",\"password\":\"CANARY_HTTP_JSON_3344\"}\n\
              | **Password** | CANARY_HTTP_TABLE_5566 |\n\
-             AKIAIOSFODNN7EXAMPL17\n\
              password:\n\
                CANARY_HTTP_NEXTLINE_7788\n\
              Ｐａｓｓｗｏｒｄ：CANARY_HTTP_FW_9900\n\
              cGFzc3dvcmQ9Q0FOQVJZX0hUVFBfQjY0\n",
+        )?;
+        std::fs::write(
+            tmp.join("03_Knowledges").join("Canary AWS.md"),
+            "# Canary AWS\nzephyrcanaryprobe key AKIAIOSFODNN7EXAMPL17\n",
         )?;
         std::fs::write(tmp.join("03_Knowledges").join("Leaked Token.md"), "# Leaked\nzephyrsrvprobe sk-proj-abcdefghijklmnopqrstuvwxyz123456")?;
         std::fs::write(tmp.join("00_Wiki_Raw").join("Raw Dump.md"), "# Raw\nzephyrsrvprobe excluded raw note.")?;
@@ -937,6 +940,7 @@ mod tests {
         for ep in [
             "/api/search?q=zephyrcanaryprobe&embeddings=true",
             "/api/note?path=03_Knowledges%2FCanary%20Note.md",
+            "/api/note?path=03_Knowledges%2FCanary%20AWS.md",
             "/api/notes",
         ] {
             let (st_c, body_c) = http_request(addr, "GET", ep, None)?;

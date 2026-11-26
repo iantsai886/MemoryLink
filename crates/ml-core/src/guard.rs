@@ -20,6 +20,11 @@ impl SecretGuard {
                     Regex::new(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_\-]{20,}\b").unwrap(),
                 ),
                 (
+                    "Stripe API / Webhook Key",
+                    Regex::new(r"\b(?:sk_live|sk_test|rk_live|rk_test|whsec)_[A-Za-z0-9]{16,}\b")
+                        .unwrap(),
+                ),
+                (
                     "Google API Key",
                     Regex::new(r"\bAIza[0-9A-Za-z\-_]{35}\b").unwrap(),
                 ),
@@ -29,7 +34,7 @@ impl SecretGuard {
                 ),
                 (
                     "AWS Access Key",
-                    Regex::new(r"\bAKIA[0-9A-Z]{16}\b").unwrap(),
+                    Regex::new(r"\b(?:AKIA|ASIA)[0-9A-Z]{16,20}\b").unwrap(),
                 ),
                 (
                     "Slack Token",
@@ -82,6 +87,10 @@ impl SecretGuard {
     /// Replaces detected secret values with `[REDACTED:<TYPE>]` before chunking, embedding,
     /// caching, search excerpts, or read surfaces.
     pub fn redact_secrets(content: &str) -> String {
+        Self::redact_secrets_inner(content, true)
+    }
+
+    fn redact_secrets_inner(content: &str, check_base64: bool) -> String {
         static RE_PRIV_BLOCK: OnceLock<Regex> = OnceLock::new();
         static RE_BEARER_JWT: OnceLock<Regex> = OnceLock::new();
         static RE_IBAN: OnceLock<Regex> = OnceLock::new();
@@ -89,6 +98,8 @@ impl SecretGuard {
         static RE_BR_CPF: OnceLock<Regex> = OnceLock::new();
         static RE_TW_NID: OnceLock<Regex> = OnceLock::new();
         static RE_CARD_CANDIDATE: OnceLock<Regex> = OnceLock::new();
+        static RE_B64_CANDIDATE: OnceLock<Regex> = OnceLock::new();
+        static RE_JSON_KV: OnceLock<Regex> = OnceLock::new();
 
         let re_priv = RE_PRIV_BLOCK.get_or_init(|| {
             Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----")
@@ -108,6 +119,12 @@ impl SecretGuard {
         let re_tw_nid = RE_TW_NID.get_or_init(|| Regex::new(r"\b[A-Z][12]\d{8}\b").unwrap());
         let re_card = RE_CARD_CANDIDATE
             .get_or_init(|| Regex::new(r"\b(?:\d[ \-]?){13,19}\b").unwrap());
+        let re_b64 = RE_B64_CANDIDATE
+            .get_or_init(|| Regex::new(r"\b[A-Za-z0-9+/]{16,}={0,2}\b").unwrap());
+        let re_json_kv = RE_JSON_KV.get_or_init(|| {
+            Regex::new(r#""([^"\\]{1,48})"\s*:\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|(\d{3,19}))"#)
+                .unwrap()
+        });
 
         // 1. Multiline private key blocks
         let mut text = re_priv
@@ -156,18 +173,83 @@ impl SecretGuard {
             })
             .into_owned();
 
-        // 4. Line-level labeled secret redaction (prose, YAML, code blocks, Markdown tables)
-        let mut out_lines: Vec<String> = Vec::new();
-        let mut table_secret_cols: Vec<(usize, &'static str)> = Vec::new();
+        // 3b. Base64-encoded secrets: decode candidate base64 tokens and redact if the decoded
+        //     UTF-8 payload triggers SecretGuard::scan or content redaction.
+        if check_base64 {
+            text = re_b64
+                .replace_all(&text, |caps: &regex::Captures| {
+                    let raw = &caps[0];
+                    if raw.len() % 4 == 0 {
+                        if let Some(bytes) = decode_base64_strict(raw) {
+                            if let Ok(decoded) = std::str::from_utf8(&bytes) {
+                                if !Self::scan(decoded).is_empty()
+                                    || Self::redact_secrets_inner(decoded, false) != decoded
+                                {
+                                    return "[REDACTED:BASE64_SECRET]".to_string();
+                                }
+                            }
+                        }
+                    }
+                    raw.to_string()
+                })
+                .into_owned();
+        }
 
-        for line in text.lines() {
+        // 4. Line-level labeled secret redaction (compact JSON, tables, YAML next-line, prose/KV)
+        let lines: Vec<&str> = text.lines().collect();
+        let mut out_lines: Vec<String> = Vec::with_capacity(lines.len());
+        let mut table_secret_cols: Vec<(usize, &'static str)> = Vec::new();
+        let mut pending_next_line_secret: Option<&'static str> = None;
+
+        for (line_idx, raw_line) in lines.iter().enumerate() {
+            // 4a. Compact JSON multi-key redaction on the line (preserves valid JSON & other keys)
+            let line_owned = re_json_kv
+                .replace_all(raw_line, |caps: &regex::Captures| {
+                    let key = &caps[1];
+                    let val_str = caps.get(2).map(|m| m.as_str());
+                    let val_num = caps.get(3).map(|m| m.as_str());
+                    if let Some(tag) = classify_label_secret_type(key) {
+                        if let Some(v) = val_str {
+                            if !v.trim().is_empty() && !v.trim().starts_with("[REDACTED:") {
+                                return format!("\"{}\":\"[REDACTED:{}]\"", key, tag);
+                            }
+                        } else if val_num.is_some() {
+                            return format!("\"{}\":\"[REDACTED:{}]\"", key, tag);
+                        }
+                    }
+                    caps[0].to_string()
+                })
+                .into_owned();
+            let line = line_owned.as_str();
             let trimmed = line.trim();
+
+            // 4b. Handle pending next-line value after a bare secret label (e.g. `password:\n  secret`)
+            if let Some(tag) = pending_next_line_secret {
+                if !trimmed.is_empty()
+                    && !trimmed.starts_with('#')
+                    && !trimmed.starts_with("```")
+                    && !trimmed.starts_with("~~~")
+                    && !trimmed.starts_with("<!--")
+                    && !trimmed.starts_with('|')
+                    && !line_has_key_value_sep(trimmed)
+                {
+                    if !trimmed.starts_with("[REDACTED:") {
+                        let indent_len = line.len() - line.trim_start().len();
+                        let indent = &line[..indent_len];
+                        out_lines.push(format!("{}[REDACTED:{}]", indent, tag));
+                        pending_next_line_secret = None;
+                        continue;
+                    }
+                }
+                if !trimmed.is_empty() {
+                    pending_next_line_secret = None;
+                }
+            }
+
+            // 4c. Markdown table rows (column-header tables, 2-col KV rows, and inline cell KV)
             if trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.matches('|').count() >= 3
             {
-                let cells: Vec<&str> = trimmed
-                    .trim_matches('|')
-                    .split('|')
-                    .collect();
+                let cells: Vec<&str> = trimmed.trim_matches('|').split('|').collect();
                 let is_sep = cells.iter().all(|c| {
                     let t = c.trim();
                     !t.is_empty() && t.chars().all(|ch| ch == '-' || ch == ':' || ch == ' ')
@@ -176,35 +258,79 @@ impl SecretGuard {
                     out_lines.push(line.to_string());
                     continue;
                 }
-                // Check if this row is a header defining any secret column
-                let detected_cols: Vec<(usize, &'static str)> = cells
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(idx, c)| classify_label_secret_type(c).map(|t| (idx, t)))
-                    .collect();
-                if !detected_cols.is_empty() {
-                    table_secret_cols = detected_cols;
+                // Check if next line is a table separator (`|---|---|`) => true header row
+                let next_is_sep = lines.get(line_idx + 1).is_some_and(|nl| {
+                    let nt = nl.trim();
+                    nt.starts_with('|')
+                        && nt.ends_with('|')
+                        && nt.trim_matches('|').split('|').all(|c| {
+                            let t = c.trim();
+                            !t.is_empty() && t.chars().all(|ch| ch == '-' || ch == ':' || ch == ' ')
+                        })
+                });
+                if next_is_sep {
+                    table_secret_cols = cells
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, c)| classify_label_secret_type(c).map(|t| (idx, t)))
+                        .collect();
                     out_lines.push(line.to_string());
                     continue;
                 }
-                if !table_secret_cols.is_empty() {
-                    let mut new_cells: Vec<String> = cells.iter().map(|c| c.to_string()).collect();
-                    for &(col_idx, tag) in &table_secret_cols {
-                        if let Some(cell) = new_cells.get_mut(col_idx) {
-                            let ct = cell.trim();
-                            if !ct.is_empty() && !ct.starts_with("[REDACTED:") {
-                                *cell = format!(" [REDACTED:{}] ", tag);
-                            }
+                let mut new_cells: Vec<String> = cells.iter().map(|c| c.to_string()).collect();
+                // Redact any known secret columns from header
+                for &(col_idx, tag) in &table_secret_cols {
+                    if let Some(cell) = new_cells.get_mut(col_idx) {
+                        let ct = cell.trim();
+                        if !ct.is_empty() && !ct.starts_with("[REDACTED:") {
+                            *cell = format!(" [REDACTED:{}] ", tag);
                         }
                     }
-                    out_lines.push(format!("|{}|", new_cells.join("|")));
-                    continue;
                 }
+                // Redact 2-column KV table rows like `| **Password** | secret |`
+                if new_cells.len() == 2 {
+                    if let Some(tag) = classify_label_secret_type(&new_cells[0]) {
+                        let ct = new_cells[1].trim();
+                        if !ct.is_empty() && !ct.starts_with("[REDACTED:") {
+                            new_cells[1] = format!(" [REDACTED:{}] ", tag);
+                        }
+                    }
+                }
+                // Redact inline `key: value` / `key=value` inside any table cell
+                for cell in &mut new_cells {
+                    let ct = cell.trim();
+                    if !ct.is_empty() && !ct.starts_with("[REDACTED:") {
+                        let redacted_cell = redact_labeled_line(ct);
+                        if redacted_cell != ct {
+                            *cell = format!(" {} ", redacted_cell);
+                        }
+                    }
+                }
+                out_lines.push(format!("|{}|", new_cells.join("|")));
+                continue;
             } else {
                 table_secret_cols.clear();
             }
 
-            out_lines.push(redact_labeled_line(line));
+            // 4d. Protect HTML comments (`<!-- ... -->`) from destructive line-level redaction
+            if trimmed.starts_with("<!--") && trimmed.ends_with("-->") {
+                out_lines.push(line.to_string());
+                continue;
+            }
+
+            // 4e. Check if line is a bare secret label whose value appears on the next line
+            if let Some(tag) = detect_bare_secret_label_line(line) {
+                pending_next_line_secret = Some(tag);
+                out_lines.push(line.to_string());
+                continue;
+            }
+
+            // 4f. Standard single-label line redaction (skip JSON lines already handled by 4a)
+            if trimmed.starts_with('{') && trimmed.ends_with('}') {
+                out_lines.push(line.to_string());
+            } else {
+                out_lines.push(redact_labeled_line(line));
+            }
         }
 
         let mut result = out_lines.join("\n");
@@ -260,11 +386,58 @@ fn luhn_valid(digits: &[u32]) -> bool {
     sum % 10 == 0
 }
 
+fn decode_base64_strict(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    let mut val = 0u32;
+    let mut bits = 0i32;
+    for &b in bytes {
+        if b == b'=' {
+            break;
+        }
+        let d = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        val = (val << 6) | (d as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((val >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn fold_fullwidth_and_strip_md(raw: &str) -> String {
+    raw.chars()
+        .filter_map(|c| {
+            let folded = match c {
+                '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+                '\u{3000}' => ' ',
+                other => other,
+            };
+            match folded {
+                '*' | '`' | '"' | '\'' | '~' => None,
+                other => Some(other),
+            }
+        })
+        .collect()
+}
+
 fn normalize_label(raw: &str) -> String {
-    let lower = raw.to_lowercase();
-    // Collapse spaced single ASCII letters like "p a s s w o r d" -> "password"
+    let folded = fold_fullwidth_and_strip_md(raw);
+    let lower = folded.to_lowercase();
+    // Collapse spaced single ASCII letters like "p a s s w o r d" -> "password", "c v v" -> "cvv"
     let parts: Vec<&str> = lower.split_whitespace().collect();
-    let collapsed = if parts.len() >= 4 && parts.iter().all(|p| p.chars().count() == 1) {
+    let collapsed = if parts.len() >= 3 && parts.iter().all(|p| p.chars().count() == 1) {
         parts.concat()
     } else {
         lower
@@ -343,13 +516,21 @@ fn classify_label_secret_type(label: &str) -> Option<&'static str> {
         return Some("BANK_PIN");
     }
 
-    // API key / token / private key
+    // API key / token / secret / private key
     if trimmed.contains("api key")
         || trimmed.contains("apikey")
         || trimmed.contains("secret key")
         || trimmed.contains("private key")
         || trimmed.contains("access token")
         || trimmed.contains("bearer token")
+        || trimmed.contains("auth token")
+        || trimmed.contains("api token")
+        || trimmed == "secret"
+        || trimmed.ends_with(" secret")
+        || trimmed.starts_with("secret ")
+        || trimmed.contains("client secret")
+        || trimmed.contains("webhook secret")
+        || trimmed.contains("api secret")
         || trimmed.contains("chave privada")
         || trimmed.contains("chave de api")
         || trimmed.contains("私鑰")
@@ -384,27 +565,77 @@ fn classify_label_secret_type(label: &str) -> Option<&'static str> {
     None
 }
 
-fn redact_labeled_line(line: &str) -> String {
-    // Find first key-value separator (`:`, `：`, `=`) outside URLs (`http://`, `https://`)
-    let mut sep_pos: Option<(usize, usize)> = None;
+fn find_kv_separator(line: &str) -> Option<(usize, usize, char)> {
     for (idx, ch) in line.char_indices() {
         if ch == ':' {
             let after = &line[idx + 1..];
             if after.starts_with("//") {
                 continue;
             }
-            sep_pos = Some((idx, 1));
-            break;
+            return Some((idx, 1, ':'));
         } else if ch == '：' {
-            sep_pos = Some((idx, ch.len_utf8()));
-            break;
+            return Some((idx, ch.len_utf8(), '：'));
         } else if ch == '=' {
-            sep_pos = Some((idx, 1));
-            break;
+            return Some((idx, 1, '='));
+        } else if ch == '＝' {
+            return Some((idx, ch.len_utf8(), '＝'));
         }
     }
+    None
+}
 
-    let Some((pos, sep_len)) = sep_pos else {
+fn line_has_key_value_sep(line: &str) -> bool {
+    find_kv_separator(line).is_some()
+}
+
+fn is_prose_lhs(lhs: &str) -> bool {
+    let trimmed = lhs.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 48 {
+        return true;
+    }
+    let lower = fold_fullwidth_and_strip_md(trimmed).to_lowercase();
+    let prose_starts = [
+        "avoid ",
+        "never ",
+        "do not ",
+        "don't ",
+        "the flag ",
+        "the deprecated ",
+        "for example",
+        "e.g.",
+        "note:",
+        "warning:",
+        "tip:",
+    ];
+    if prose_starts.iter().any(|p| lower.starts_with(p)) {
+        return true;
+    }
+    // Allow spaced single-letter labels like "P A S S W O R D", otherwise cap at 4 words
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    if words.len() > 4 && !words.iter().all(|w| w.chars().count() == 1) {
+        return true;
+    }
+    false
+}
+
+fn detect_bare_secret_label_line(line: &str) -> Option<&'static str> {
+    let (pos, sep_len, _sep_ch) = find_kv_separator(line)?;
+    let lhs = &line[..pos];
+    let rhs_trimmed = line[pos + sep_len..].trim();
+    if is_prose_lhs(lhs) {
+        return None;
+    }
+    let is_bare_or_block = rhs_trimmed.is_empty()
+        || matches!(rhs_trimmed, "|" | ">" | "|-" | ">-" | "|+" | ">+");
+    if is_bare_or_block {
+        classify_label_secret_type(lhs)
+    } else {
+        None
+    }
+}
+
+fn redact_labeled_line(line: &str) -> String {
+    let Some((pos, sep_len, sep_ch)) = find_kv_separator(line) else {
         return line.to_string();
     };
     let lhs = &line[..pos];
@@ -414,8 +645,27 @@ fn redact_labeled_line(line: &str) -> String {
         return line.to_string();
     }
 
-    // Only redact when the left-hand side is a short label (not a full prose sentence)
-    if lhs.chars().count() > 48 {
+    // Never damage HTML comment closing delimiters
+    if rhs.contains("-->") {
+        return line.to_string();
+    }
+
+    // Skip harmless prose mentioning `password=` without an assigned value, e.g.:
+    //   Avoid putting `password=` in URLs
+    //   Never log password= in plaintext
+    //   The deprecated flag "password=" was removed
+    if sep_ch == '=' || sep_ch == '＝' {
+        if let Some(first_rhs) = rhs.chars().next() {
+            if matches!(first_rhs, '`' | '"' | '\'' | ')' | ',' | '.' | ';') {
+                return line.to_string();
+            }
+            if first_rhs.is_whitespace() && !lhs.ends_with(char::is_whitespace) {
+                return line.to_string();
+            }
+        }
+    }
+
+    if is_prose_lhs(lhs) {
         return line.to_string();
     }
 

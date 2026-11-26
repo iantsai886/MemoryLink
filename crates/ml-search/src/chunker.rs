@@ -267,16 +267,16 @@ pub fn chunk_note(note: &Note, config: &ChunkConfig) -> Vec<NoteChunk> {
     }
 
     for sec in sections {
-        // Hard-token exclusion: skip sections containing raw API keys / private keys
-        if config.secret_guard && !SecretGuard::scan(&sec.body).is_empty() {
-            continue;
-        }
-        // Content-level redaction before splitting, embedding, and caching
+        // Content-level redaction FIRST so search and read surfaces share the exact same guarantee
         let effective_body = if config.secret_guard {
             SecretGuard::redact_secrets(&sec.body)
         } else {
             sec.body.clone()
         };
+        // Defense-in-depth: skip any section that still triggers hard-token scan after redaction
+        if config.secret_guard && !SecretGuard::scan(&effective_body).is_empty() {
+            continue;
+        }
         let pieces = split_with_overlap(&effective_body, config.max_chunk_chars, config.overlap_chars);
         for piece in pieces {
             if config.max_chunks_per_note > 0 && chunks.len() >= config.max_chunks_per_note {
@@ -422,9 +422,15 @@ Safe architectural notes about MemoryLink.
 Do not share sk-proj-abcdefghijklmnopqrstuvwxyz123456 with anyone.";
         let note = make_note("03_Knowledges/Mixed.md", "Mixed", body);
         let chunks = chunk_note(&note, &ChunkConfig::default());
-        assert_eq!(chunks.len(), 1);
+        assert!(!chunks.is_empty());
         assert_eq!(chunks[0].heading_path.as_deref(), Some("Public Info"));
-        assert!(!chunks[0].text.contains("sk-proj-"));
+        for c in &chunks {
+            assert!(!c.text.contains("sk-proj-"), "raw credential leaked in chunk: {}", c.text);
+        }
+        assert!(
+            chunks.iter().any(|c| c.text.contains("[REDACTED:API_KEY]")),
+            "expected redacted placeholder in chunked output"
+        );
     }
 
     #[test]

@@ -227,6 +227,7 @@ fn privacy_gate_mcp_over_real_stdio_embeddings_on_and_off() -> anyhow::Result<()
 fn canary_redaction_across_cli_and_mcp_stdio_never_leaks() -> anyhow::Result<()> {
     let tmp = setup_privacy_vault("memorylink_canary_surfaces", "canarysurfaceprobe")?;
     let canary_rel = "03_Knowledges/Canary Mixed.md";
+    let canary_aws_rel = "03_Knowledges/Canary AWS.md";
     std::fs::write(
         tmp.join("03_Knowledges").join("Canary Mixed.md"),
         "# Canary Mixed\n\
@@ -237,11 +238,14 @@ fn canary_redaction_across_cli_and_mcp_stdio_never_leaks() -> anyhow::Result<()>
          secret: CANARY_STRIPE_YAML_1122\n\
          {\"user\":\"alice\",\"password\":\"CANARY_JSON_2KEY_3344\",\"role\":\"ops\"}\n\
          | **Password** | CANARY_TABLE_CELL_5566 |\n\
-         AKIAIOSFODNN7EXAMPL17\n\
          password:\n\
            CANARY_NEXTLINE_7788\n\
          Ｐａｓｓｗｏｒｄ：CANARY_FULLWIDTH_9900\n\
          cGFzc3dvcmQ9Q0FOQVJZX0I2NF8xMTIy\n",
+    )?;
+    std::fs::write(
+        tmp.join("03_Knowledges").join("Canary AWS.md"),
+        "# Canary AWS\ncanarysurfaceprobe aws key AKIAIOSFODNN7EXAMPL17\n",
     )?;
     let bin = env!("CARGO_BIN_EXE_memorylink");
     let canaries = [
@@ -290,6 +294,10 @@ fn canary_redaction_across_cli_and_mcp_stdio_never_leaks() -> anyhow::Result<()>
         json!({
             "jsonrpc": "2.0", "id": 4, "method": "tools/call",
             "params": { "name": "read_note", "arguments": { "rel_path": canary_rel } }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": { "name": "read_note", "arguments": { "rel_path": canary_aws_rel } }
         }),
     ];
     {
