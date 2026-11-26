@@ -31,6 +31,9 @@ WIKI RAW ──────────► [ MemoryLink Core (Rust) ] ───�
 ## Quickstart
 
 ```powershell
+# Fetch and SHA-256-verify the pinned local ONNX model (one-time on a fresh clone)
+cargo run -p ml-cli -- fetch-model
+
 # Build & test all 7 Rust crates
 cargo test --workspace
 

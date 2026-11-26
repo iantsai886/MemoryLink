@@ -21,7 +21,8 @@ No note content is ever sent to a cloud embedding API.
      - `config.json`: `7135149f7cffa1a573466c6e4d8423ed73b62fd2332c575bf738a0d033f70df7`
      - `special_tokens_map.json`: `b6d346be366a7d1d48332dbc9fdf3bf8960b5d879522b7799ddba59e76237ee3`
      - `tokenizer_config.json`: `9261e7d79b44c8195c1cada2b453e55b00aeb81e907a6664974b4d7776172ab3`
-   - **Fail-closed integrity:** `SearchEngine::search_vault` propagates SHA-256, unpinned-model, and offline missing-model errors directly to the caller (`Err(...)`) rather than silently falling back to BM25. Callers who want keyword + graph search without embeddings explicitly set `[rag] enabled = false`, `--no-embeddings`, or `use_embeddings: false`.
+   - **Fail-closed integrity & sanitized errors:** `SearchEngine::search_vault` propagates SHA-256, unpinned-model, and offline missing-model errors directly (`Err`) using short client-facing error codes (`MODEL_INTEGRITY_ERROR`, `MODEL_UNPINNED_ERROR`, `MODEL_OFFLINE_MISSING`, `MODEL_LOAD_ERROR`) without exposing absolute filesystem paths or raw hashes to CLI/MCP/HTTP clients (detailed diagnostics go to local stderr logs). Callers who want keyword + graph search without embeddings explicitly set `[rag] enabled = false`, `--no-embeddings`, or `use_embeddings: false`.
+   - **Deterministic provisioning on a fresh clone:** Run `cargo run -p ml-cli -- fetch-model` (or set `MEMORYLINK_ONNX_MODEL_DIR`) to download and SHA-256-verify the pinned snapshot before running `cargo test --workspace`.
    - **Offline / Bundled Local Path:** Set `model_path = "/path/to/snapshot"` and/or `offline = true` under `[rag]` in `.memorylink/config.toml` to load strictly from local disk with zero network calls.
    - Chunk vectors are cached in `<vault>/.memorylink/embeddings/index.json` keyed by `(model_id, rel_path#chunk_index, content_hash)` so unchanged chunks are never re-embedded.
 
