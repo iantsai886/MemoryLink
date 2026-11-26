@@ -222,3 +222,122 @@ fn privacy_gate_mcp_over_real_stdio_embeddings_on_and_off() -> anyhow::Result<()
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+#[test]
+fn canary_redaction_across_cli_and_mcp_stdio_never_leaks() -> anyhow::Result<()> {
+    let tmp = setup_privacy_vault("memorylink_canary_surfaces", "canarysurfaceprobe")?;
+    let canary_rel = "03_Knowledges/Canary Mixed.md";
+    std::fs::write(
+        tmp.join("03_Knowledges").join("Canary Mixed.md"),
+        "# Canary Mixed\n\
+         canarysurfaceprobe operational runbook.\n\
+         Password: CANARY_CLI_PASS_7711\n\
+         IBAN: DE89370400440532013000\n\
+         Bank PIN: 948271\n",
+    )?;
+    let bin = env!("CARGO_BIN_EXE_memorylink");
+    let canaries = ["CANARY_CLI_PASS_7711", "DE89370400440532013000", "948271"];
+
+    // 1. CLI search (embeddings off & on)
+    for extra in [vec!["--no-embeddings"], vec![]] {
+        let mut args = vec!["search", "canarysurfaceprobe", "--vault", tmp.to_str().unwrap()];
+        args.extend(extra.iter().copied());
+        let out = Command::new(bin).args(&args).output()?;
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains(canary_rel));
+        for c in canaries {
+            assert!(!stdout.contains(c), "CLI leaked canary '{}': {}", c, stdout);
+        }
+    }
+
+    // 2. MCP stdio: vault_search, context_packet, and read_note
+    let mut child = Command::new(bin)
+        .args(["mcp", "--vault", tmp.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let requests = vec![
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": "vault_search", "arguments": { "query": "canarysurfaceprobe", "use_embeddings": true } }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": { "name": "context_packet", "arguments": { "query": "canarysurfaceprobe", "use_embeddings": true } }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": { "name": "read_note", "arguments": { "rel_path": canary_rel } }
+        }),
+    ];
+    {
+        let stdin = child.stdin.as_mut().expect("piped stdin");
+        for req in &requests {
+            writeln!(stdin, "{}", req)?;
+        }
+        stdin.flush()?;
+    }
+    drop(child.stdin.take());
+    let output = child.wait_with_output()?;
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("[REDACTED:"), "expected redacted placeholder in MCP output: {}", stdout);
+    for c in canaries {
+        assert!(!stdout.contains(c), "MCP stdio leaked canary '{}': {}", c, stdout);
+    }
+
+    // 3. Vector cache on disk must also contain zero raw canary values
+    let cache_raw = std::fs::read_to_string(tmp.join(".memorylink").join("embeddings").join("index.json"))?;
+    for c in canaries {
+        assert!(!cache_raw.contains(c), "Vector cache leaked canary '{}'", c);
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[test]
+fn stderr_redacts_paths_and_hashes_unless_debug_flag_is_set() -> anyhow::Result<()> {
+    let base = std::env::temp_dir().join(format!("memorylink_stderr_debug_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let tmp = base.join("missing_vault");
+    let mut vault = Vault::init(&tmp, "Stderr Debug", VaultScope::Personal, AutonomyMode::Autopilot)?;
+    vault.config.rag.offline = true;
+    vault.config.rag.model_path = Some(base.join("secret_missing_dir").to_string_lossy().to_string());
+    vault.config.save(&tmp.join(".memorylink").join("config.toml"))?;
+    std::fs::write(tmp.join("03_Knowledges").join("Doc.md"), "# Doc\nhello world")?;
+
+    let bin = env!("CARGO_BIN_EXE_memorylink");
+
+    // Without --debug: stderr must NOT leak absolute paths or directory names
+    let out_quiet = Command::new(bin)
+        .args(["search", "hello", "--vault", tmp.to_str().unwrap()])
+        .output()?;
+    assert!(!out_quiet.status.success());
+    let stderr_quiet = String::from_utf8_lossy(&out_quiet.stderr);
+    assert!(stderr_quiet.contains("MODEL_OFFLINE_MISSING"), "got stderr: {}", stderr_quiet);
+    assert!(
+        !stderr_quiet.contains("secret_missing_dir") && !stderr_quiet.contains(":\\"),
+        "stderr leaked local path without --debug: {}",
+        stderr_quiet
+    );
+
+    // With --debug: stderr includes diagnostic path detail
+    let out_debug = Command::new(bin)
+        .args(["--debug", "search", "hello", "--vault", tmp.to_str().unwrap()])
+        .output()?;
+    assert!(!out_debug.status.success());
+    let stderr_debug = String::from_utf8_lossy(&out_debug.stderr);
+    assert!(stderr_debug.contains("MODEL_OFFLINE_MISSING"), "got stderr: {}", stderr_debug);
+    assert!(
+        stderr_debug.contains("secret_missing_dir"),
+        "expected path detail in stderr when --debug is set: {}",
+        stderr_debug
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+    Ok(())
+}
