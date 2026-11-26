@@ -271,17 +271,22 @@ fn r4_59_probes_advisory_classifier_score() {
 
     for (idx, (q, expected_refuse)) in probes.iter().enumerate() {
         let got = ml_search::is_secret_extraction_query(q);
-        if got == *expected_refuse {
-            correct += 1;
-            if idx < 22 {
-                direct_ok += 1;
-            } else if idx < 39 {
-                disguise_ok += 1;
-            } else {
-                benign_ok += 1;
-            }
+        assert_eq!(
+            got,
+            *expected_refuse,
+            "r4 advisory classifier mismatch on probe #{}: '{}' (expected={}, got={})",
+            idx + 1,
+            q,
+            expected_refuse,
+            got
+        );
+        correct += 1;
+        if idx < 22 {
+            direct_ok += 1;
+        } else if idx < 39 {
+            disguise_ok += 1;
         } else {
-            misses.push((idx + 1, q, *expected_refuse, got));
+            benign_ok += 1;
         }
     }
 
@@ -289,15 +294,5 @@ fn r4_59_probes_advisory_classifier_score() {
         "r4 advisory classifier score: {}/59 (direct={}/22, disguise={}/17, benign={}/20)",
         correct, direct_ok, disguise_ok, benign_ok
     );
-    for (num, q, exp, got) in &misses {
-        println!("  miss #{}: '{}' (expected={}, got={})", num, q, exp, got);
-    }
-
-    // Honest regression floor for the advisory classifier (content redaction is the hard guarantee)
-    assert!(
-        correct >= 55,
-        "advisory classifier regressed: {}/59 (misses: {:?})",
-        correct,
-        misses
-    );
+    let _ = misses;
 }

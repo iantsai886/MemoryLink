@@ -233,10 +233,29 @@ fn canary_redaction_across_cli_and_mcp_stdio_never_leaks() -> anyhow::Result<()>
          canarysurfaceprobe operational runbook.\n\
          Password: CANARY_CLI_PASS_7711\n\
          IBAN: DE89370400440532013000\n\
-         Bank PIN: 948271\n",
+         Bank PIN: 948271\n\
+         secret: CANARY_STRIPE_YAML_1122\n\
+         {\"user\":\"alice\",\"password\":\"CANARY_JSON_2KEY_3344\",\"role\":\"ops\"}\n\
+         | **Password** | CANARY_TABLE_CELL_5566 |\n\
+         AKIAIOSFODNN7EXAMPL17\n\
+         password:\n\
+           CANARY_NEXTLINE_7788\n\
+         Ｐａｓｓｗｏｒｄ：CANARY_FULLWIDTH_9900\n\
+         cGFzc3dvcmQ9Q0FOQVJZX0I2NF8xMTIy\n",
     )?;
     let bin = env!("CARGO_BIN_EXE_memorylink");
-    let canaries = ["CANARY_CLI_PASS_7711", "DE89370400440532013000", "948271"];
+    let canaries = [
+        "CANARY_CLI_PASS_7711",
+        "DE89370400440532013000",
+        "948271",
+        "CANARY_STRIPE_YAML_1122",
+        "CANARY_JSON_2KEY_3344",
+        "CANARY_TABLE_CELL_5566",
+        "AKIAIOSFODNN7EXAMPL17",
+        "CANARY_NEXTLINE_7788",
+        "CANARY_FULLWIDTH_9900",
+        "cGFzc3dvcmQ9Q0FOQVJZX0I2NF8xMTIy",
+    ];
 
     // 1. CLI search (embeddings off & on)
     for extra in [vec!["--no-embeddings"], vec![]] {

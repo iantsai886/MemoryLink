@@ -849,7 +849,17 @@ mod tests {
         std::fs::write(tmp.join("03_Knowledges").join("Allowed Note.md"), "# Allowed\nzephyrsrvprobe safe note.")?;
         std::fs::write(
             tmp.join("03_Knowledges").join("Canary Note.md"),
-            "# Canary\nzephyrcanaryprobe runbook.\nPassword: CANARY_HTTP_PASS_5512\nIBAN: DE89370400440532013000\n",
+            "# Canary\nzephyrcanaryprobe runbook.\n\
+             Password: CANARY_HTTP_PASS_5512\n\
+             IBAN: DE89370400440532013000\n\
+             secret: CANARY_HTTP_YAML_1122\n\
+             {\"user\":\"bob\",\"password\":\"CANARY_HTTP_JSON_3344\"}\n\
+             | **Password** | CANARY_HTTP_TABLE_5566 |\n\
+             AKIAIOSFODNN7EXAMPL17\n\
+             password:\n\
+               CANARY_HTTP_NEXTLINE_7788\n\
+             Ｐａｓｓｗｏｒｄ：CANARY_HTTP_FW_9900\n\
+             cGFzc3dvcmQ9Q0FOQVJZX0hUVFBfQjY0\n",
         )?;
         std::fs::write(tmp.join("03_Knowledges").join("Leaked Token.md"), "# Leaked\nzephyrsrvprobe sk-proj-abcdefghijklmnopqrstuvwxyz123456")?;
         std::fs::write(tmp.join("00_Wiki_Raw").join("Raw Dump.md"), "# Raw\nzephyrsrvprobe excluded raw note.")?;
@@ -912,7 +922,18 @@ mod tests {
         assert!(!cache_raw.contains("CANARY_HTTP_PASS_5512"));
         assert!(!cache_raw.contains("DE89370400440532013000"));
 
-        // A2) Canary redaction across HTTP /api/search, /api/note, and /api/notes
+        // A2) Canary redaction across HTTP /api/search, /api/note, and /api/notes (all 7 r5 leak formats)
+        let http_canaries = [
+            "CANARY_HTTP_PASS_5512",
+            "DE89370400440532013000",
+            "CANARY_HTTP_YAML_1122",
+            "CANARY_HTTP_JSON_3344",
+            "CANARY_HTTP_TABLE_5566",
+            "AKIAIOSFODNN7EXAMPL17",
+            "CANARY_HTTP_NEXTLINE_7788",
+            "CANARY_HTTP_FW_9900",
+            "cGFzc3dvcmQ9Q0FOQVJZX0hUVFBfQjY0",
+        ];
         for ep in [
             "/api/search?q=zephyrcanaryprobe&embeddings=true",
             "/api/note?path=03_Knowledges%2FCanary%20Note.md",
@@ -920,8 +941,9 @@ mod tests {
         ] {
             let (st_c, body_c) = http_request(addr, "GET", ep, None)?;
             assert_eq!(st_c, 200, "unexpected status for {}: {}", ep, body_c);
-            assert!(!body_c.contains("CANARY_HTTP_PASS_5512"), "{} leaked password canary: {}", ep, body_c);
-            assert!(!body_c.contains("DE89370400440532013000"), "{} leaked IBAN canary: {}", ep, body_c);
+            for canary in http_canaries {
+                assert!(!body_c.contains(canary), "{} leaked canary '{}': {}", ep, canary, body_c);
+            }
             assert!(body_c.contains("[REDACTED:"), "{} missing [REDACTED: placeholder: {}", ep, body_c);
         }
 
