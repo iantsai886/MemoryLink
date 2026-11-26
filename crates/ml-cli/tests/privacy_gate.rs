@@ -3,17 +3,22 @@ use serde_json::json;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-fn local_pinned_onnx_dir() -> Option<std::path::PathBuf> {
-    let p = std::env::temp_dir()
-        .join("memorylink_onnx_test_models")
-        .join("models--Xenova--all-MiniLM-L6-v2")
-        .join("snapshots")
-        .join("751bff37182d3f1213fa05d7196b954e230abad9");
-    if p.join("onnx").join("model_quantized.onnx").is_file() {
-        Some(p)
-    } else {
-        None
-    }
+fn require_pinned_onnx_dir() -> std::path::PathBuf {
+    let p = std::env::var("MEMORYLINK_ONNX_MODEL_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::env::temp_dir()
+                .join("memorylink_onnx_test_models")
+                .join("models--Xenova--all-MiniLM-L6-v2")
+                .join("snapshots")
+                .join("751bff37182d3f1213fa05d7196b954e230abad9")
+        });
+    assert!(
+        p.join("onnx").join("model_quantized.onnx").is_file(),
+        "Mandatory embeddings-on privacy test requires pinned ONNX snapshot at {} (set MEMORYLINK_ONNX_MODEL_DIR or warm cache via onnx_smoke_test)",
+        p.display()
+    );
+    p
 }
 
 fn setup_privacy_vault(prefix: &str, probe: &str) -> anyhow::Result<std::path::PathBuf> {
@@ -26,9 +31,8 @@ fn setup_privacy_vault(prefix: &str, probe: &str) -> anyhow::Result<std::path::P
         AutonomyMode::Autopilot,
     )?;
     vault.config.rag.offline = true;
-    if let Some(dir) = local_pinned_onnx_dir() {
-        vault.config.rag.model_path = Some(dir.to_string_lossy().to_string());
-    }
+    let dir = require_pinned_onnx_dir();
+    vault.config.rag.model_path = Some(dir.to_string_lossy().to_string());
     vault
         .config
         .save(&tmp.join(".memorylink").join("config.toml"))?;
@@ -83,20 +87,25 @@ fn privacy_gate_excludes_secret_and_wiki_raw_from_cli_search_and_citations() -> 
         assert!(!stdout.contains("Leaked Token.md"));
         assert!(!stdout.contains("Raw Dump.md"));
         assert!(!stdout.contains("sk-proj-"));
+        if extra_args.is_empty() {
+            assert!(
+                stdout.contains("\"retrieval_mode\": \"hybrid\""),
+                "expected mandatory hybrid mode on embeddings-on CLI run: {}",
+                stdout
+            );
+        }
     }
 
     let cache_path = tmp.join(".memorylink").join("embeddings").join("index.json");
-    if local_pinned_onnx_dir().is_some() {
-        assert!(
-            cache_path.is_file(),
-            "expected vector cache on embeddings-on CLI run"
-        );
-        let cache_raw = std::fs::read_to_string(&cache_path)?;
-        assert!(cache_raw.contains("03_Knowledges/Allowed Note.md"));
-        assert!(!cache_raw.contains("Leaked Token.md"));
-        assert!(!cache_raw.contains("Raw Dump.md"));
-        assert!(!cache_raw.contains("sk-proj-"));
-    }
+    assert!(
+        cache_path.is_file(),
+        "expected vector cache on mandatory embeddings-on CLI run"
+    );
+    let cache_raw = std::fs::read_to_string(&cache_path)?;
+    assert!(cache_raw.contains("03_Knowledges/Allowed Note.md"));
+    assert!(!cache_raw.contains("Leaked Token.md"));
+    assert!(!cache_raw.contains("Raw Dump.md"));
+    assert!(!cache_raw.contains("sk-proj-"));
 
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
@@ -189,20 +198,26 @@ fn privacy_gate_mcp_over_real_stdio_embeddings_on_and_off() -> anyhow::Result<()
             assert!(text.contains("\"citations\""));
             assert!(text.contains("\"formatted_context\""));
         }
+        if idx == 3 || idx == 4 {
+            assert!(
+                text.contains("\"retrieval_mode\": \"hybrid\""),
+                "expected mandatory hybrid mode on embeddings-on MCP stdio response {}: {}",
+                idx + 1,
+                text
+            );
+        }
     }
 
     let cache_path = tmp.join(".memorylink").join("embeddings").join("index.json");
-    if local_pinned_onnx_dir().is_some() {
-        assert!(
-            cache_path.is_file(),
-            "expected vector cache on embeddings-on MCP run"
-        );
-        let cache_raw = std::fs::read_to_string(&cache_path)?;
-        assert!(cache_raw.contains("03_Knowledges/Allowed Note.md"));
-        assert!(!cache_raw.contains("Leaked Token.md"));
-        assert!(!cache_raw.contains("Raw Dump.md"));
-        assert!(!cache_raw.contains("sk-proj-"));
-    }
+    assert!(
+        cache_path.is_file(),
+        "expected vector cache on mandatory embeddings-on MCP stdio run"
+    );
+    let cache_raw = std::fs::read_to_string(&cache_path)?;
+    assert!(cache_raw.contains("03_Knowledges/Allowed Note.md"));
+    assert!(!cache_raw.contains("Leaked Token.md"));
+    assert!(!cache_raw.contains("Raw Dump.md"));
+    assert!(!cache_raw.contains("sk-proj-"));
 
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())

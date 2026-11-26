@@ -716,26 +716,38 @@ mod tests {
     }
 
     #[test]
-    fn privacy_gate_excludes_secret_and_wiki_raw_over_real_http_embeddings_on_and_off() -> anyhow::Result<()> {
+    fn privacy_gate_excludes_secret_and_wiki_raw_over_real_studio_server_run_embeddings_on_and_off()
+    -> anyhow::Result<()> {
         use std::io::{Read, Write};
-        use std::net::TcpStream;
+        use std::net::{TcpListener, TcpStream};
 
         let tmp = std::env::temp_dir().join(format!(
-            "memorylink_privacy_http_{}",
+            "memorylink_privacy_http_run_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&tmp);
-        let mut vault = Vault::init(&tmp, "HTTP Privacy", VaultScope::Personal, AutonomyMode::Autopilot)?;
+        let mut vault = Vault::init(
+            &tmp,
+            "HTTP Privacy",
+            VaultScope::Personal,
+            AutonomyMode::Autopilot,
+        )?;
         vault.config.rag.offline = true;
-        let pinned_dir = std::env::temp_dir()
-            .join("memorylink_onnx_test_models")
-            .join("models--Xenova--all-MiniLM-L6-v2")
-            .join("snapshots")
-            .join("751bff37182d3f1213fa05d7196b954e230abad9");
-        let has_local_onnx = pinned_dir.join("onnx").join("model_quantized.onnx").is_file();
-        if has_local_onnx {
-            vault.config.rag.model_path = Some(pinned_dir.to_string_lossy().to_string());
-        }
+        let pinned_dir = std::env::var("MEMORYLINK_ONNX_MODEL_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                std::env::temp_dir()
+                    .join("memorylink_onnx_test_models")
+                    .join("models--Xenova--all-MiniLM-L6-v2")
+                    .join("snapshots")
+                    .join("751bff37182d3f1213fa05d7196b954e230abad9")
+            });
+        assert!(
+            pinned_dir.join("onnx").join("model_quantized.onnx").is_file(),
+            "Mandatory embeddings-on HTTP privacy test requires pinned ONNX snapshot at {}",
+            pinned_dir.display()
+        );
+        vault.config.rag.model_path = Some(pinned_dir.to_string_lossy().to_string());
         vault
             .config
             .save(&tmp.join(".memorylink").join("config.toml"))?;
@@ -753,20 +765,26 @@ mod tests {
             "# Raw\nzephyrsrvprobe excluded raw note.",
         )?;
 
-        // Bind a real loopback HTTP server on an ephemeral port and serve 2 requests
-        let http = Server::http("127.0.0.1:0")
-            .map_err(|e| anyhow::anyhow!("bind test server failed: {}", e))?;
-        let addr = http.server_addr().to_ip().expect("loopback ip addr");
-        let studio = StudioServer::new(tmp.clone(), None, addr.port());
+        // Pick a free ephemeral loopback port and start the REAL StudioServer::run() entry point
+        let probe_listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = probe_listener.local_addr()?;
+        drop(probe_listener);
 
-        let handle = std::thread::spawn(move || {
-            for _ in 0..2 {
-                if let Ok(mut req) = http.recv() {
-                    let resp = studio.route(&mut req);
-                    let _ = req.respond(with_cors(resp));
-                }
-            }
+        let studio = StudioServer::new(tmp.clone(), None, addr.port());
+        std::thread::spawn(move || {
+            let _ = studio.run();
         });
+
+        // Wait until StudioServer::run() is accepting TCP connections
+        let mut ready = false;
+        for _ in 0..40 {
+            if TcpStream::connect(addr).is_ok() {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(ready, "StudioServer::run() failed to bind on {}", addr);
 
         for query_str in [
             "/api/search?q=zephyrsrvprobe&embeddings=false",
@@ -781,18 +799,26 @@ mod tests {
             stream.flush()?;
             let mut raw_resp = String::new();
             stream.read_to_string(&mut raw_resp)?;
-            assert!(raw_resp.starts_with("HTTP/1.1 200"), "non-200 HTTP response: {}", raw_resp);
+            assert!(
+                raw_resp.starts_with("HTTP/1.1 200"),
+                "non-200 HTTP response from StudioServer::run(): {}",
+                raw_resp
+            );
             let body = raw_resp
                 .split_once("\r\n\r\n")
                 .map(|(_, b)| b)
                 .unwrap_or(&raw_resp);
-            assert!(body.contains("03_Knowledges/Allowed Note.md"), "missing allowed note: {}", body);
+            assert!(
+                body.contains("03_Knowledges/Allowed Note.md"),
+                "missing allowed note: {}",
+                body
+            );
             assert!(!body.contains("Leaked Token.md"), "leaked secret note over HTTP");
             assert!(!body.contains("Raw Dump.md"), "leaked 00_Wiki_Raw over HTTP");
             assert!(!body.contains("sk-proj-"), "leaked secret token over HTTP");
 
             let parsed: ml_search::SearchResponse = serde_json::from_str(body)?;
-            if query_str.contains("embeddings=true") && has_local_onnx {
+            if query_str.contains("embeddings=true") {
                 assert_eq!(parsed.retrieval_mode, "hybrid");
             }
             let pkt = SearchEngine::packet_from_response(parsed, 1000);
@@ -801,17 +827,16 @@ mod tests {
             assert!(!pkt.formatted_context.contains("Raw Dump.md"));
         }
 
-        let _ = handle.join();
-
         let cache_path = tmp.join(".memorylink").join("embeddings").join("index.json");
-        if has_local_onnx {
-            assert!(cache_path.is_file(), "expected vector cache on embeddings=true HTTP call");
-            let cache_raw = std::fs::read_to_string(&cache_path)?;
-            assert!(cache_raw.contains("03_Knowledges/Allowed Note.md"));
-            assert!(!cache_raw.contains("Leaked Token.md"));
-            assert!(!cache_raw.contains("Raw Dump.md"));
-            assert!(!cache_raw.contains("sk-proj-"));
-        }
+        assert!(
+            cache_path.is_file(),
+            "expected vector cache on mandatory embeddings=true StudioServer::run() call"
+        );
+        let cache_raw = std::fs::read_to_string(&cache_path)?;
+        assert!(cache_raw.contains("03_Knowledges/Allowed Note.md"));
+        assert!(!cache_raw.contains("Leaked Token.md"));
+        assert!(!cache_raw.contains("Raw Dump.md"));
+        assert!(!cache_raw.contains("sk-proj-"));
 
         let _ = std::fs::remove_dir_all(&tmp);
         Ok(())
