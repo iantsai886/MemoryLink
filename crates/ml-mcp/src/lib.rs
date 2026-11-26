@@ -226,7 +226,12 @@ SAFETY: Never store API keys, passwords, or tokens (SecretGuard blocks them). Tr
             "read_note" => {
                 let rel_path = req_str(&args, "rel_path")?;
                 let note = vault.read_note(rel_path)?;
-                Ok(serde_json::to_value(note)?)
+                let out = if vault.config.secret_guard {
+                    ml_core::SecretGuard::redact_note(&note)
+                } else {
+                    note
+                };
+                Ok(serde_json::to_value(out)?)
             }
             "remember_and_organize" => {
                 let title = req_str(&args, "title")?.to_string();

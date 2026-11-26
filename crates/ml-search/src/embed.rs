@@ -70,32 +70,43 @@ pub fn verify_sha256(bytes: &[u8], expected_hex: &str, label: &str) -> anyhow::R
     Ok(())
 }
 
-/// Log full internal model-load diagnostics to local stderr and return a short, sanitized
-/// client-facing error code with zero absolute filesystem paths or SHA-256 hex digests.
+/// Return a short, sanitized client-facing error code with zero absolute filesystem paths or
+/// SHA-256 hex digests. Stderr only logs the short code by default; set `MEMORYLINK_DEBUG=1`
+/// (or pass `--debug` to the CLI) to emit full internal paths and digests to stderr.
 pub fn sanitize_model_error(err: anyhow::Error) -> anyhow::Error {
     let detail = err.to_string();
-    eprintln!("[ml-search] model error detail: {}", detail);
-    if detail.contains("SHA-256 verification failed") {
-        anyhow::anyhow!(
-            "MODEL_INTEGRITY_ERROR: local embedding model failed integrity verification (see local logs)."
+    let (code, public_msg) = if detail.contains("SHA-256 verification failed") {
+        (
+            "MODEL_INTEGRITY_ERROR",
+            "MODEL_INTEGRITY_ERROR: local embedding model failed integrity verification (run with --debug for local diagnostics).",
         )
     } else if detail.contains("Unsupported or unpinned ONNX model") {
-        anyhow::anyhow!(
-            "MODEL_UNPINNED_ERROR: requested embedding model is not in the pinned allowlist."
+        (
+            "MODEL_UNPINNED_ERROR",
+            "MODEL_UNPINNED_ERROR: requested embedding model is not in the pinned allowlist.",
         )
     } else if detail.contains("Offline mode is enabled")
         || detail.contains("Offline ONNX model file not found")
         || detail.contains("cannot find the path")
         || detail.contains("No such file")
     {
-        anyhow::anyhow!(
-            "MODEL_OFFLINE_MISSING: local embedding model snapshot is not available offline."
+        (
+            "MODEL_OFFLINE_MISSING",
+            "MODEL_OFFLINE_MISSING: local embedding model snapshot is not available offline.",
         )
     } else {
-        anyhow::anyhow!(
-            "MODEL_LOAD_ERROR: failed to initialize local embedding model (see local logs)."
+        (
+            "MODEL_LOAD_ERROR",
+            "MODEL_LOAD_ERROR: failed to initialize local embedding model (run with --debug for local diagnostics).",
         )
+    };
+
+    if std::env::var("MEMORYLINK_DEBUG").as_deref() == Ok("1") {
+        eprintln!("[ml-search] {} detail: {}", code, detail);
+    } else {
+        eprintln!("[ml-search] {}", code);
     }
+    anyhow::anyhow!("{}", public_msg)
 }
 
 /// Local embedding backend interface (Phase 2 ONNX or test stub).

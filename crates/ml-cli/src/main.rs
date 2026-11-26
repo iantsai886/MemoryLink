@@ -17,6 +17,9 @@ use std::path::PathBuf;
     about = "MemoryLink: Modular, Obsidian-compatible, auto-organizing Second Brain hub for all AIs"
 )]
 struct Cli {
+    /// Emit verbose local diagnostics (including model paths/digests) to stderr
+    #[arg(long, global = true)]
+    debug: bool,
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -244,6 +247,9 @@ fn launch_studio(vault: PathBuf, port: u16, static_dir: Option<PathBuf>, auto_op
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    if cli.debug {
+        std::env::set_var("MEMORYLINK_DEBUG", "1");
+    }
     let Some(command) = cli.command else {
         // Double-click mode: auto-select vault next to MemoryLink.exe and open Studio UI!
         let exe_dir = std::env::current_exe()

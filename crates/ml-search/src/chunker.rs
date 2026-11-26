@@ -229,17 +229,22 @@ fn split_with_overlap(text: &str, max_chars: usize, overlap_chars: usize) -> Vec
 }
 
 pub fn chunk_note(note: &Note, config: &ChunkConfig) -> Vec<NoteChunk> {
+    let safe_title = if config.secret_guard {
+        SecretGuard::redact_secrets(&note.frontmatter.title)
+    } else {
+        note.frontmatter.title.clone()
+    };
     let sections = split_into_sections(&note.body);
     let mut chunks = Vec::new();
     let mut chunk_index = 0usize;
 
     if sections.is_empty() {
         let fallback_text = if note.frontmatter.tags.is_empty() {
-            note.frontmatter.title.clone()
+            safe_title.clone()
         } else {
             format!(
                 "{} [{}]",
-                note.frontmatter.title,
+                safe_title,
                 note.frontmatter.tags.join(", ")
             )
         };
@@ -249,7 +254,7 @@ pub fn chunk_note(note: &Note, config: &ChunkConfig) -> Vec<NoteChunk> {
                 chunk_id: format!("{}#0", note.rel_path),
                 note_id: note.frontmatter.id.clone(),
                 rel_path: note.rel_path.clone(),
-                title: note.frontmatter.title.clone(),
+                title: safe_title,
                 module: note.frontmatter.module.clone(),
                 chunk_index: 0,
                 heading_path: None,
@@ -262,14 +267,24 @@ pub fn chunk_note(note: &Note, config: &ChunkConfig) -> Vec<NoteChunk> {
     }
 
     for sec in sections {
-        let pieces = split_with_overlap(&sec.body, config.max_chunk_chars, config.overlap_chars);
+        // Hard-token exclusion: skip sections containing raw API keys / private keys
+        if config.secret_guard && !SecretGuard::scan(&sec.body).is_empty() {
+            continue;
+        }
+        // Content-level redaction before splitting, embedding, and caching
+        let effective_body = if config.secret_guard {
+            SecretGuard::redact_secrets(&sec.body)
+        } else {
+            sec.body.clone()
+        };
+        let pieces = split_with_overlap(&effective_body, config.max_chunk_chars, config.overlap_chars);
         for piece in pieces {
             if config.max_chunks_per_note > 0 && chunks.len() >= config.max_chunks_per_note {
                 return chunks;
             }
             let contextual_text = match &sec.heading_path {
-                Some(hp) => format!("{} > {}\n{}", note.frontmatter.title, hp, piece),
-                None => format!("{}\n{}", note.frontmatter.title, piece),
+                Some(hp) => format!("{} > {}\n{}", safe_title, hp, piece),
+                None => format!("{}\n{}", safe_title, piece),
             };
             if config.secret_guard && !SecretGuard::scan(&contextual_text).is_empty() {
                 continue;
@@ -279,7 +294,7 @@ pub fn chunk_note(note: &Note, config: &ChunkConfig) -> Vec<NoteChunk> {
                 chunk_id: format!("{}#{}", note.rel_path, chunk_index),
                 note_id: note.frontmatter.id.clone(),
                 rel_path: note.rel_path.clone(),
-                title: note.frontmatter.title.clone(),
+                title: safe_title.clone(),
                 module: note.frontmatter.module.clone(),
                 chunk_index,
                 heading_path: sec.heading_path.clone(),

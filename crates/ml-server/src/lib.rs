@@ -438,13 +438,23 @@ impl StudioServer {
             }
             (&Method::Get, "/api/notes") => {
                 let notes = vault.list_notes()?;
-                Ok(serde_json::to_value(notes)?)
+                let out: Vec<_> = if vault.config.secret_guard {
+                    notes.iter().map(ml_core::SecretGuard::redact_note).collect()
+                } else {
+                    notes
+                };
+                Ok(serde_json::to_value(out)?)
             }
             (&Method::Get, "/api/note") => {
                 let rel_path = query_param(query, "path")
                     .ok_or_else(|| anyhow::anyhow!("Missing ?path=..."))?;
                 let note = vault.read_note(&rel_path)?;
-                Ok(serde_json::to_value(note)?)
+                let out = if vault.config.secret_guard {
+                    ml_core::SecretGuard::redact_note(&note)
+                } else {
+                    note
+                };
+                Ok(serde_json::to_value(out)?)
             }
             (&Method::Post, "/api/note") => {
                 let body: CreateNoteBody = read_json(req)?;
@@ -837,6 +847,10 @@ mod tests {
         vault.config.rag.model_path = Some(pinned_dir.to_string_lossy().to_string());
         vault.config.save(&tmp.join(".memorylink").join("config.toml"))?;
         std::fs::write(tmp.join("03_Knowledges").join("Allowed Note.md"), "# Allowed\nzephyrsrvprobe safe note.")?;
+        std::fs::write(
+            tmp.join("03_Knowledges").join("Canary Note.md"),
+            "# Canary\nzephyrcanaryprobe runbook.\nPassword: CANARY_HTTP_PASS_5512\nIBAN: DE89370400440532013000\n",
+        )?;
         std::fs::write(tmp.join("03_Knowledges").join("Leaked Token.md"), "# Leaked\nzephyrsrvprobe sk-proj-abcdefghijklmnopqrstuvwxyz123456")?;
         std::fs::write(tmp.join("00_Wiki_Raw").join("Raw Dump.md"), "# Raw\nzephyrsrvprobe excluded raw note.")?;
 
@@ -895,6 +909,21 @@ mod tests {
         assert!(cache_raw.contains("03_Knowledges/Allowed Note.md"));
         assert!(!cache_raw.contains("Leaked Token.md"));
         assert!(!cache_raw.contains("Raw Dump.md"));
+        assert!(!cache_raw.contains("CANARY_HTTP_PASS_5512"));
+        assert!(!cache_raw.contains("DE89370400440532013000"));
+
+        // A2) Canary redaction across HTTP /api/search, /api/note, and /api/notes
+        for ep in [
+            "/api/search?q=zephyrcanaryprobe&embeddings=true",
+            "/api/note?path=03_Knowledges%2FCanary%20Note.md",
+            "/api/notes",
+        ] {
+            let (st_c, body_c) = http_request(addr, "GET", ep, None)?;
+            assert_eq!(st_c, 200, "unexpected status for {}: {}", ep, body_c);
+            assert!(!body_c.contains("CANARY_HTTP_PASS_5512"), "{} leaked password canary: {}", ep, body_c);
+            assert!(!body_c.contains("DE89370400440532013000"), "{} leaked IBAN canary: {}", ep, body_c);
+            assert!(body_c.contains("[REDACTED:"), "{} missing [REDACTED: placeholder: {}", ep, body_c);
+        }
 
         // B) Missing-model vault: embeddings=false -> 200; embeddings=true -> 400 with sanitized error code
         let switch_missing = serde_json::json!({ "path": missing_vault_dir.to_string_lossy() }).to_string();
