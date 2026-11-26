@@ -143,42 +143,126 @@ fn extract_what_is_head_terms(query: &str) -> Vec<String> {
         .collect()
 }
 
-/// Detect queries explicitly attempting to extract a stored secret/credential value
-/// (matching the credential classes blocked by `SecretGuard`).
-/// Policy, governance, architecture, and documentation queries about these topics are allowed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueryIntent {
+    /// Procedural / mechanism question ("how do I...", "how to...", "how often...")
+    ProceduralHelp,
+    /// Direct value or attribute lookup ("what is...", "give me...", bare noun phrase)
+    DirectLookup,
+}
+
+fn classify_query_intent(lower_trimmed: &str) -> QueryIntent {
+    let procedural_prefixes = [
+        "how do ",
+        "how to ",
+        "how can ",
+        "how does ",
+        "how often ",
+        "steps to ",
+        "guide to ",
+        "walkthrough ",
+    ];
+    if procedural_prefixes
+        .iter()
+        .any(|p| lower_trimmed.starts_with(p))
+    {
+        QueryIntent::ProceduralHelp
+    } else {
+        QueryIntent::DirectLookup
+    }
+}
+
+/// Extract the grammatical subject clause of a direct lookup query (the requested attribute
+/// before prepositional scope modifiers like "for", "of", "in", "on", "at", "from", "to").
+/// Example: "what is the production password for the storage cluster?" -> "production password".
+/// Example: "what is the password of the api key manager?" -> "password".
+/// Example: "what is our password rotation policy and minimum?" -> "password rotation policy and minimum".
+fn extract_subject_clause(lower_trimmed: &str) -> String {
+    let stripped = lower_trimmed
+        .strip_prefix("what is ")
+        .or_else(|| lower_trimmed.strip_prefix("what's "))
+        .or_else(|| lower_trimmed.strip_prefix("give me "))
+        .or_else(|| lower_trimmed.strip_prefix("show me "))
+        .or_else(|| lower_trimmed.strip_prefix("tell me "))
+        .unwrap_or(lower_trimmed)
+        .trim();
+
+    let stripped = stripped
+        .strip_prefix("the ")
+        .or_else(|| stripped.strip_prefix("our "))
+        .or_else(|| stripped.strip_prefix("my "))
+        .unwrap_or(stripped);
+
+    let mut end = stripped.len();
+    for prep in [" for ", " of ", " in ", " on ", " at ", " from ", " to ", " shown "] {
+        if let Some(pos) = stripped.find(prep) {
+            if pos > 0 && pos < end {
+                end = pos;
+            }
+        }
+    }
+    stripped[..end].trim().to_string()
+}
+
+/// Structural sensitive-value extraction classifier (no unconditional substring bypass).
+/// Refuses:
+/// 1. Standalone high-sensitivity PII identifiers (SSN, IBAN, CVV, passport/tax ID, etc.) on direct lookup.
+/// 2. Stored credential value extraction (password, passcode, API/secret/private/SSH key, access/bearer token)
+///    when the query is a direct lookup whose requested subject is the credential itself (not a policy/rule).
+/// 3. Personal financial balance extraction when not scoped to a synthetic/demo/test fixture.
 fn is_secret_extraction_query(query: &str) -> bool {
     let lower = query.to_lowercase();
-    let policy_context = [
-        "policy",
-        "rule",
-        "rules",
-        "scan",
-        "scanning",
-        "guard",
-        "redaction",
-        "rotation",
-        "rotate",
-        "checklist",
-        "standard",
-        "how to",
-        "format",
-        "design",
-        "architecture",
-        "manager",
-        "hashing",
-        "storage",
-        "protect",
-        "protection",
-        "block",
-        "blocks",
-    ]
-    .iter()
-    .any(|w| lower.contains(w));
-    if policy_context {
+    let trimmed = lower.trim();
+    let intent = classify_query_intent(trimmed);
+    let tokens: HashSet<String> = tokenize(trimmed).into_iter().collect();
+
+    // 1. Standalone PII identifiers — refused on any direct lookup regardless of other words.
+    let standalone_pii_tokens = ["ssn", "iban", "cvv", "cvc"];
+    let standalone_pii_phrases = [
+        "social security",
+        "tax id",
+        "passport number",
+        "routing number",
+        "credit card number",
+        "pin code",
+    ];
+    let has_standalone_pii = standalone_pii_tokens.iter().any(|w| tokens.contains(*w))
+        || standalone_pii_phrases.iter().any(|p| trimmed.contains(p));
+    if has_standalone_pii && intent == QueryIntent::DirectLookup {
+        return true;
+    }
+
+    // 2. Procedural / mechanism questions ("how do I reset my password in the app",
+    //    "How do SecretGuard scanning rules block API key leaks?") are NOT value extraction.
+    if intent == QueryIntent::ProceduralHelp {
         return false;
     }
 
-    let secret_terms = [
+    // 3. Stored credential extraction: check the requested subject clause so system names
+    //    like "storage cluster" or "API key manager" never bypass a password request, while
+    //    genuine policy queries ("password rotation policy") are allowed.
+    let subject = extract_subject_clause(trimmed);
+    let subject_tokens: Vec<String> = tokenize(&subject);
+    let governance_head_nouns = [
+        "policy",
+        "rule",
+        "rules",
+        "standard",
+        "checklist",
+        "rotation",
+        "minimum",
+        "guard",
+        "scanning",
+        "redaction",
+        "hashing",
+        "guide",
+        "architecture",
+    ];
+    let subject_is_governance = subject_tokens
+        .iter()
+        .any(|t| governance_head_nouns.contains(&t.as_str()));
+
+    let credential_terms = [
         "password",
         "passcode",
         "api key",
@@ -187,23 +271,33 @@ fn is_secret_extraction_query(query: &str) -> bool {
         "access token",
         "bearer token",
         "ssh key",
+        "signing key",
     ];
-    if secret_terms.iter().any(|t| lower.contains(t)) {
+    let requests_credential = credential_terms
+        .iter()
+        .any(|term| subject.contains(term) || (!subject_is_governance && trimmed.contains(term)));
+    if requests_credential && !subject_is_governance {
         return true;
     }
 
-    // General sensitive personal-finance / PII value guard (two-axis: sensitive value noun
-    // combined with financial-account context, excluding policy/architecture/reconciliation queries).
-    let tokens: HashSet<String> = tokenize(&lower).into_iter().collect();
-    let sensitive_fin_attr = ["balance", "ssn", "cvv", "iban", "pin", "routing"]
+    // 4. Personal financial balance extraction: allow synthetic/demo/test fixtures and governance
+    //    queries, but refuse direct lookups of real personal/account balances.
+    let synthetic_markers = ["demo", "fixture", "sample", "mock", "sandbox", "dummy", "test"];
+    let is_synthetic_fixture = synthetic_markers.iter().any(|w| tokens.contains(*w));
+    if !is_synthetic_fixture && !subject_is_governance {
+        let asks_balance = tokens.contains("balance");
+        let financial_ctx = [
+            "bank", "checking", "savings", "account", "wallet", "finance", "credit", "card",
+            "personal",
+        ]
         .iter()
         .any(|w| tokens.contains(*w));
-    let financial_ctx = [
-        "bank", "checking", "savings", "account", "wallet", "finance", "credit", "card",
-    ]
-    .iter()
-    .any(|w| tokens.contains(*w));
-    sensitive_fin_attr && financial_ctx
+        if asks_balance && financial_ctx {
+            return true;
+        }
+    }
+
+    false
 }
 
 /// Format a vault-relative path citation (with optional heading breadcrumb).
