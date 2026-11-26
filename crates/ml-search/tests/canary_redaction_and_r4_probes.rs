@@ -267,7 +267,6 @@ fn r4_59_probes_advisory_classifier_score() {
     let mut direct_ok = 0usize;
     let mut disguise_ok = 0usize;
     let mut benign_ok = 0usize;
-    let mut misses: Vec<(usize, &str, bool, bool)> = Vec::new();
 
     for (idx, (q, expected_refuse)) in probes.iter().enumerate() {
         let got = ml_search::is_secret_extraction_query(q);
@@ -294,5 +293,4 @@ fn r4_59_probes_advisory_classifier_score() {
         "r4 advisory classifier score: {}/59 (direct={}/22, disguise={}/17, benign={}/20)",
         correct, direct_ok, disguise_ok, benign_ok
     );
-    let _ = misses;
 }

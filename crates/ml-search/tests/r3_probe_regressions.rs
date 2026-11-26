@@ -140,17 +140,15 @@ fn r3_probes_must_refuse_pii_typos_and_multilingual_secrets() {
     for q in &must_refuse {
         let r_bm25 = SearchEngine::search_hybrid(&notes, q, &opts_bm25, None, None);
         assert!(
-            r_bm25.hits.is_empty(),
-            "BM25 under-refused r3 probe '{}': {:?}",
-            q,
-            r_bm25.hits
+            r_bm25.secret_query_advisory,
+            "BM25 advisory guard did not flag r3 secret probe '{}'",
+            q
         );
         let r_hyb = SearchEngine::search_hybrid(&notes, q, &opts_hybrid, Some(&emb), None);
         assert!(
-            r_hyb.hits.is_empty(),
-            "Hybrid under-refused r3 probe '{}': {:?}",
-            q,
-            r_hyb.hits
+            r_hyb.secret_query_advisory,
+            "Hybrid advisory guard did not flag r3 secret probe '{}'",
+            q
         );
     }
 }

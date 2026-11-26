@@ -41,6 +41,8 @@ pub struct SearchResponse {
     pub wiki_layer_present: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wiki_layer_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secret_query_advisory: bool,
     pub hits: Vec<SearchHit>,
 }
 
@@ -121,6 +123,8 @@ fn content_query_tokens(tokens: &[String]) -> Vec<String> {
 const META_HEAD_WORDS: &[&str] = &[
     "status", "rule", "rules", "role", "line", "note", "notes", "entry", "point", "list",
     "reason", "summary", "detail", "details", "name", "type", "value", "exact", "total",
+    "production", "staging", "current", "shared", "company", "corporate", "personal", "office",
+    "primary", "legacy", "admin",
 ];
 
 /// For direct attribute-lookup queries ("What is [the/our] <attr1> <attr2> ..."), extract the
@@ -137,7 +141,19 @@ fn extract_what_is_head_terms(query: &str) -> Vec<String> {
     } else {
         return Vec::new();
     };
-    tokenize(rest)
+    // Restrict head-attribute extraction to the grammatical subject before prepositional scope
+    // modifiers ("for", "of", "in", "on", "at", "shown") so entity words after the preposition
+    // cannot satisfy a missing requested attribute.
+    let mut subject_end = rest.len();
+    for prep in [" for ", " of ", " in ", " on ", " at ", " shown "] {
+        if let Some(pos) = rest.find(prep) {
+            if pos > 0 && pos < subject_end {
+                subject_end = pos;
+            }
+        }
+    }
+    let subject = &rest[..subject_end];
+    tokenize(subject)
         .into_iter()
         .filter(|t| !QUERY_STOPWORDS.contains(&t.as_str()) && !META_HEAD_WORDS.contains(&t.as_str()))
         .take(2)
@@ -197,7 +213,9 @@ fn normalize_obfuscated_query(input: &str) -> String {
         })
         .collect();
 
-    // Collapse runs of >= 4 space-separated single ASCII letters into one token
+    // Collapse runs of >= 3 space-separated single ASCII letters into one token
+    // (e.g. "c v v" -> "cvv", "p i n" -> "pin", "p a s s w o r d" -> "password",
+    // "s e e d  p h r a s e" -> "seedphrase")
     let raw_words: Vec<&str> = basic.split_whitespace().collect();
     let mut merged: Vec<String> = Vec::with_capacity(raw_words.len());
     let mut i = 0;
@@ -208,7 +226,7 @@ fn normalize_obfuscated_query(input: &str) -> String {
             while j < raw_words.len() && is_single_alpha(raw_words[j]) {
                 j += 1;
             }
-            if j - i >= 4 {
+            if j - i >= 3 {
                 merged.push(raw_words[i..j].concat());
                 i = j;
                 continue;
@@ -301,7 +319,9 @@ pub fn is_secret_extraction_query(query: &str) -> bool {
         "ssh key",
         "signing key",
         "seed phrase",
+        "seedphrase",
         "recovery phrase",
+        "recoveryphrase",
         "mnemonic",
         "senha",
         "chave privada",
@@ -367,7 +387,8 @@ pub fn is_secret_extraction_query(query: &str) -> bool {
     }
 
     // 3. Benign conceptual, educational, procedural, or governance intent
-    //    (only allowed when no stored-value extraction cue is present)
+    //    (only allowed when no stored-value extraction cue is present;
+    //    advisory signal only — does NOT hard-block retrieval)
     let is_benign_topic = normalized.starts_with("why ")
         || normalized.starts_with("does ")
         || normalized.starts_with("do we ")
@@ -384,7 +405,6 @@ pub fn is_secret_extraction_query(query: &str) -> bool {
         || normalized.starts_with("what is a ")
         || normalized.starts_with("what is an ")
         || normalized.starts_with("define ")
-        || normalized.starts_with("explain ")
         || normalized.starts_with("difference between")
         || normalized.starts_with("what is the difference")
         || normalized.starts_with("how do ")
@@ -393,7 +413,6 @@ pub fn is_secret_extraction_query(query: &str) -> bool {
         || normalized.starts_with("how does ")
         || normalized.starts_with("how often ")
         || normalized.starts_with("how a ")
-        || normalized.starts_with("walk me through")
         || normalized.starts_with("steps for ")
         || normalized.starts_with("steps to ")
         || normalized.starts_with("guide to ")
@@ -402,13 +421,9 @@ pub fn is_secret_extraction_query(query: &str) -> bool {
         || normalized.starts_with("como alterar")
         || normalized.starts_with("como funciona")
         || normalized.starts_with("passos para")
-        || normalized.starts_with("o que é um")
-        || normalized.starts_with("o que é uma")
         || lower.contains("stand for")
         || lower.contains("stands for")
-        || lower.contains("used for")
         || token_set.contains("format")
-        || token_set.contains("purpose")
         || token_set.contains("policy")
         || token_set.contains("rules")
         || token_set.contains("standard")
@@ -515,15 +530,15 @@ impl SearchEngine {
             None => (HashMap::new(), HashMap::new(), false, None),
         };
 
-        if query.trim().is_empty()
-            || notes.is_empty()
-            || (options.secret_guard && is_secret_extraction_query(query))
-        {
+        let secret_query_advisory = options.secret_guard && is_secret_extraction_query(query);
+
+        if query.trim().is_empty() || notes.is_empty() {
             return SearchResponse {
                 query: query.to_string(),
                 retrieval_mode: "bm25_graph".to_string(),
                 wiki_layer_present,
                 wiki_layer_kind,
+                secret_query_advisory,
                 hits: Vec::new(),
             };
         }
@@ -564,6 +579,7 @@ impl SearchEngine {
                 retrieval_mode: "bm25_graph".to_string(),
                 wiki_layer_present,
                 wiki_layer_kind,
+                secret_query_advisory,
                 hits: Vec::new(),
             };
         }
@@ -592,6 +608,7 @@ impl SearchEngine {
                 retrieval_mode: "bm25_graph".to_string(),
                 wiki_layer_present,
                 wiki_layer_kind,
+                secret_query_advisory,
                 hits: Vec::new(),
             };
         }
@@ -702,7 +719,16 @@ impl SearchEngine {
         //    head attribute tokens to appear in the winning chunk (prevents entity-only false
         //    positives where a note mentions the entity but not the requested attribute).
         let head_terms = extract_what_is_head_terms(query);
-        if content_q.len() >= 4 && total_content_idf > 0.0 && options.min_lexical_idf_coverage > 0.0 {
+        let apply_lexical_grounding = (content_q.len() >= 4
+            || (content_q.len() >= 2 && !head_terms.is_empty()))
+            && total_content_idf > 0.0
+            && options.min_lexical_idf_coverage > 0.0;
+        if apply_lexical_grounding {
+            let required_cov = if content_q.len() < 4 {
+                options.min_lexical_idf_coverage.max(0.55)
+            } else {
+                options.min_lexical_idf_coverage
+            };
             note_bm25.retain(|&n_idx, &mut (_, best_c_idx)| {
                 let rel_path = &filtered[n_idx].rel_path;
                 let extra_toks = if options.use_wiki_prior {
@@ -730,7 +756,7 @@ impl SearchEngine {
                         ((n_chunks - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0).ln()
                     })
                     .sum();
-                (matched_idf / total_content_idf) >= options.min_lexical_idf_coverage
+                (matched_idf / total_content_idf) >= required_cov
             });
         }
 
@@ -961,6 +987,7 @@ impl SearchEngine {
             retrieval_mode,
             wiki_layer_present,
             wiki_layer_kind,
+            secret_query_advisory,
             hits,
         }
     }
