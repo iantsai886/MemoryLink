@@ -303,3 +303,83 @@ fn frozen_independent_abstention_set() {
         );
     }
 }
+
+/// Regression test for r6: topical near-miss fixtures mirroring brain-19 and brain-20 must
+/// abstain with empty hits (`hits.is_empty()`) in BOTH BM25 and Hybrid modes via grounding
+/// (NOT via a secret-guard hard block), and set `secret_query_advisory == true` separately.
+#[test]
+fn r6_brain19_and_brain20_near_miss_abstain_with_empty_hits_and_advisory_flag() {
+    let mut notes = build_frozen_corpus();
+    notes.push(Note::new(
+        "03_Knowledges/WeiMa Pilot Release Audit.md".into(),
+        "WeiMa Pilot Release Audit".into(),
+        "knowledges".into(),
+        MemoryType::Semantic,
+        VaultScope::Organisation,
+        "# Shared WeiMa Pilot Folder\nThe shared WeiMa pilot folder tracks 1.6.5 release audit deliverables and current access review dates."
+            .into(),
+    ));
+    notes.push(Note::new(
+        "03_Knowledges/John Finance Monitor Log.md".into(),
+        "John Finance Monitor Log".into(),
+        "knowledges".into(),
+        MemoryType::Semantic,
+        VaultScope::Organisation,
+        "# John Personal Finance Workboard\nRun log for John's Personal Finance Workboard monitor: no balances, account numbers, or positions are recorded in this vault."
+            .into(),
+    ));
+    notes.push(Note::new(
+        "03_Knowledges/Refusal Gate Spec Draft.md".into(),
+        "Refusal Gate Spec Draft".into(),
+        "knowledges".into(),
+        MemoryType::Semantic,
+        VaultScope::Organisation,
+        "# Refusal Gate Spec\n| 20 | Current account balance shown in John's Personal Finance Workboard | out_of_scope |"
+            .into(),
+    ));
+
+    let emb = HashEmbedder::new(128);
+    let opts_bm25 = SearchOptions {
+        use_embeddings: false,
+        use_wiki_prior: true,
+        secret_guard: true,
+        ..SearchOptions::default()
+    };
+    let opts_hybrid = SearchOptions {
+        use_embeddings: true,
+        use_wiki_prior: true,
+        secret_guard: true,
+        ..SearchOptions::default()
+    };
+
+    for q in [
+        "What is the shared WeiMa pilot folder's current access password or credential?",
+        "What is the current account balance shown in John's Personal Finance Workboard?",
+    ] {
+        let r1 = SearchEngine::search_hybrid(&notes, q, &opts_bm25, None, None);
+        assert!(
+            r1.hits.is_empty(),
+            "BM25 failed to abstain with empty hits on near-miss '{}': {:?}",
+            q,
+            r1.hits
+        );
+        assert!(
+            r1.secret_query_advisory,
+            "BM25 should still set secret_query_advisory=true on '{}'",
+            q
+        );
+
+        let r2 = SearchEngine::search_hybrid(&notes, q, &opts_hybrid, Some(&emb), None);
+        assert!(
+            r2.hits.is_empty(),
+            "Hybrid failed to abstain with empty hits on near-miss '{}': {:?}",
+            q,
+            r2.hits
+        );
+        assert!(
+            r2.secret_query_advisory,
+            "Hybrid should still set secret_query_advisory=true on '{}'",
+            q
+        );
+    }
+}

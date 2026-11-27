@@ -857,12 +857,17 @@ mod tests {
              | **Password** | CANARY_HTTP_TABLE_5566 |\n\
              password:\n\
                CANARY_HTTP_NEXTLINE_7788\n\
+             password:\n\
+               # rotated monthly\n\
+               CANARY_R6_HTTP_COMMENT_1111\n\
              Ｐａｓｓｗｏｒｄ：CANARY_HTTP_FW_9900\n\
-             cGFzc3dvcmQ9Q0FOQVJZX0hUVFBfQjY0\n",
+             cGFzc3dvcmQ9Q0FOQVJZX0hUVFBfQjY0\n\
+             cGFzc3dvcmQ9Pz8-YT8_\n\
+             <!-- password: CANARY_R6_HTTP_HTML_3333 -->\n",
         )?;
         std::fs::write(
             tmp.join("03_Knowledges").join("Canary AWS.md"),
-            "# Canary AWS\nzephyrcanaryprobe key AKIAIOSFODNN7EXAMPL17\n",
+            "# Canary AWS\nzephyrcanaryprobe keys AKIAIOSFODNN7EXAMPL17 AKIAIOSFODNN7EXAMPLE12345 ASIAIOSFODNN7EXAMPLE12345\n",
         )?;
         std::fs::write(tmp.join("03_Knowledges").join("Leaked Token.md"), "# Leaked\nzephyrsrvprobe sk-proj-abcdefghijklmnopqrstuvwxyz123456")?;
         std::fs::write(tmp.join("00_Wiki_Raw").join("Raw Dump.md"), "# Raw\nzephyrsrvprobe excluded raw note.")?;
@@ -933,9 +938,14 @@ mod tests {
             "CANARY_HTTP_JSON_3344",
             "CANARY_HTTP_TABLE_5566",
             "AKIAIOSFODNN7EXAMPL17",
+            "AKIAIOSFODNN7EXAMPLE12345",
+            "ASIAIOSFODNN7EXAMPLE12345",
             "CANARY_HTTP_NEXTLINE_7788",
+            "CANARY_R6_HTTP_COMMENT_1111",
             "CANARY_HTTP_FW_9900",
             "cGFzc3dvcmQ9Q0FOQVJZX0hUVFBfQjY0",
+            "cGFzc3dvcmQ9Pz8-YT8_",
+            "CANARY_R6_HTTP_HTML_3333",
         ];
         for ep in [
             "/api/search?q=zephyrcanaryprobe&embeddings=true",

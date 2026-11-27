@@ -240,12 +240,17 @@ fn canary_redaction_across_cli_and_mcp_stdio_never_leaks() -> anyhow::Result<()>
          | **Password** | CANARY_TABLE_CELL_5566 |\n\
          password:\n\
            CANARY_NEXTLINE_7788\n\
+         password:\n\
+           # rotated monthly\n\
+           CANARY_R6_COMMENT_NEXTLINE_1111\n\
          Ｐａｓｓｗｏｒｄ：CANARY_FULLWIDTH_9900\n\
-         cGFzc3dvcmQ9Q0FOQVJZX0I2NF8xMTIy\n",
+         cGFzc3dvcmQ9Q0FOQVJZX0I2NF8xMTIy\n\
+         cGFzc3dvcmQ9Pz8-YT8_\n\
+         <!-- password: CANARY_R6_HTML_COMMENT_3333 -->\n",
     )?;
     std::fs::write(
         tmp.join("03_Knowledges").join("Canary AWS.md"),
-        "# Canary AWS\ncanarysurfaceprobe aws key AKIAIOSFODNN7EXAMPL17\n",
+        "# Canary AWS\ncanarysurfaceprobe aws keys AKIAIOSFODNN7EXAMPL17 AKIAIOSFODNN7EXAMPLE12345 ASIAIOSFODNN7EXAMPLE12345\n",
     )?;
     let bin = env!("CARGO_BIN_EXE_memorylink");
     let canaries = [
@@ -256,9 +261,14 @@ fn canary_redaction_across_cli_and_mcp_stdio_never_leaks() -> anyhow::Result<()>
         "CANARY_JSON_2KEY_3344",
         "CANARY_TABLE_CELL_5566",
         "AKIAIOSFODNN7EXAMPL17",
+        "AKIAIOSFODNN7EXAMPLE12345",
+        "ASIAIOSFODNN7EXAMPLE12345",
         "CANARY_NEXTLINE_7788",
+        "CANARY_R6_COMMENT_NEXTLINE_1111",
         "CANARY_FULLWIDTH_9900",
         "cGFzc3dvcmQ9Q0FOQVJZX0I2NF8xMTIy",
+        "cGFzc3dvcmQ9Pz8-YT8_",
+        "CANARY_R6_HTML_COMMENT_3333",
     ];
 
     // 1. CLI search (embeddings off & on)
