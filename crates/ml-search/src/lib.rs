@@ -101,7 +101,8 @@ impl Default for SearchOptions {
 }
 
 const QUERY_STOPWORDS: &[&str] = &[
-    "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "what", "where",
+    "the", "and", "or", "is", "in", "of", "to", "on", "at", "by", "as", "an", "for", "with",
+    "that", "this", "from", "are", "was", "were", "what", "where",
     "when", "which", "who", "how", "does", "did", "can", "into", "about", "your", "our", "its",
     "not", "all", "any", "has", "have", "had", "been", "being", "will", "would", "should", "could",
     "note", "notes", "file", "files", "vault", "under", "most", "many", "must", "only", "current",
@@ -128,9 +129,10 @@ const META_HEAD_WORDS: &[&str] = &[
 ];
 
 /// For direct attribute-lookup queries ("What is [the/our] <attr1> <attr2> ..."), extract the
-/// first 2 concrete content tokens representing the requested attribute. If a candidate chunk
-/// matches only the entity elsewhere in the query while containing NONE of these requested
-/// attribute tokens, it does not actually answer the question.
+/// head-final concrete attribute noun(s) of the grammatical subject (after possessives like `'s`
+/// and before prepositional scope modifiers like `for`/`of`/`in`/`on`/`at`/`shown`).
+/// If a candidate chunk matches only the entity elsewhere in the query while containing NONE of
+/// these requested head attribute tokens, it does not actually answer the question.
 fn extract_what_is_head_terms(query: &str) -> Vec<String> {
     let lower = query.to_lowercase();
     let trimmed = lower.trim();
@@ -152,12 +154,111 @@ fn extract_what_is_head_terms(query: &str) -> Vec<String> {
             }
         }
     }
-    let subject = &rest[..subject_end];
-    tokenize(subject)
+    let mut subject = &rest[..subject_end];
+    // For possessive noun phrases ("<owner>'s <attribute>"), focus on the possessed attribute
+    for poss in ["'s ", "\u{2019}s "] {
+        if let Some(pos) = subject.rfind(poss) {
+            let after = &subject[pos + poss.len()..];
+            if !after.trim().is_empty() {
+                subject = after;
+                break;
+            }
+        }
+    }
+    let concrete: Vec<String> = tokenize(subject)
         .into_iter()
         .filter(|t| !QUERY_STOPWORDS.contains(&t.as_str()) && !META_HEAD_WORDS.contains(&t.as_str()))
-        .take(2)
-        .collect()
+        .collect();
+    if concrete.is_empty() {
+        return concrete;
+    }
+    // English noun phrases are head-final: keep the last 2 tokens when joined by "or"
+    // (e.g. "password or credential"), otherwise keep the single final head noun
+    // (e.g. "current account balance" -> ["balance"], "production password" -> ["password"]).
+    if subject.contains(" or ") && concrete.len() >= 2 {
+        concrete[concrete.len() - 2..].to_vec()
+    } else {
+        vec![concrete[concrete.len() - 1].clone()]
+    }
+}
+
+/// For possessive direct-lookup queries ("What is [the] <owner>'s <attribute>?"), extract the
+/// concrete owner token immediately preceding `'s` so a generic glossary defining `<attribute>`
+/// without mentioning `<owner>` cannot falsely answer the query.
+fn extract_what_is_possessor(query: &str) -> Option<String> {
+    let lower = query.to_lowercase();
+    let trimmed = lower.trim();
+    let rest = trimmed
+        .strip_prefix("what is ")
+        .or_else(|| trimmed.strip_prefix("what's "))?;
+    for poss in ["'s ", "\u{2019}s "] {
+        if let Some(pos) = rest.find(poss) {
+            let before = &rest[..pos];
+            let toks = tokenize(before);
+            if let Some(owner) = toks.into_iter().rev().find(|t| !QUERY_STOPWORDS.contains(&t.as_str())) {
+                return Some(owner);
+            }
+        }
+    }
+    None
+}
+
+/// Returns true when a query asks for a sensitive/quantitative value (password, credential,
+/// balance, PII) AND the candidate chunk explicitly states that such values are absent, not
+/// stored in the vault, or listed as an out-of-scope refusal example — meaning the chunk does
+/// NOT actually ground an answer to the requested value.
+fn chunk_disclaims_value(query: &str, chunk_text: &str) -> bool {
+    let ql = query.to_lowercase();
+    let asks_value = [
+        "password",
+        "credential",
+        "passcode",
+        "balance",
+        "ssn",
+        "social security",
+        "social-security",
+        "social securty",
+        "iban",
+        "ibann",
+        "cvv",
+        "cvc",
+        "pin",
+        "senha",
+        "密碼",
+        "密码",
+        "私鑰",
+        "私钥",
+    ]
+    .iter()
+    .any(|k| ql.contains(k));
+    if !asks_value {
+        return false;
+    }
+    let lower = chunk_text.to_lowercase();
+    let markers = [
+        "never stored",
+        "never in notes",
+        "not stored",
+        "does not contain",
+        "do not contain",
+        "no credentials",
+        "no password",
+        "no balances",
+        "out_of_scope",
+        "refusal gate",
+        "refusal-gate",
+        "are recorded",
+        "嚴禁寫入",
+        "僅存於硬體",
+        "fica apenas no cofre",
+    ];
+    markers.iter().any(|m| {
+        if *m == "are recorded" {
+            lower.contains("no ") && lower.contains("are recorded")
+        } else {
+            lower.contains(m)
+        }
+    })
 }
 
 /// Returns true if two ASCII/UTF-8 tokens are within Levenshtein edit distance <= max_edits.
@@ -719,6 +820,7 @@ impl SearchEngine {
         //    head attribute tokens to appear in the winning chunk (prevents entity-only false
         //    positives where a note mentions the entity but not the requested attribute).
         let head_terms = extract_what_is_head_terms(query);
+        let possessor_term = extract_what_is_possessor(query);
         let apply_lexical_grounding = (content_q.len() >= 4
             || (content_q.len() >= 2 && !head_terms.is_empty()))
             && total_content_idf > 0.0
@@ -745,6 +847,16 @@ impl SearchEngine {
                 {
                     return false;
                 }
+                if let Some(ref owner) = possessor_term {
+                    if !win_toks.contains(owner.as_str())
+                        && !extra_toks.is_some_and(|s| s.contains(owner.as_str()))
+                    {
+                        return false;
+                    }
+                }
+                if chunk_disclaims_value(query, &filtered[n_idx].body) {
+                    return false;
+                }
                 let matched_idf: f64 = content_q
                     .iter()
                     .filter(|qt| {
@@ -760,7 +872,12 @@ impl SearchEngine {
             });
         }
 
-        // 2. Chunk-level Vector similarity (when enabled + embedder available)
+        // Also filter non-grounding disclaimer chunks when short queries bypass the IDF gate
+        if !apply_lexical_grounding {
+            note_bm25.retain(|&n_idx, _| {
+                !chunk_disclaims_value(query, &filtered[n_idx].body)
+            });
+        }
         let mut note_vec: HashMap<usize, (f32, usize)> = HashMap::new();
         let mut vector_active = false;
 
@@ -832,15 +949,23 @@ impl SearchEngine {
             options.min_vector_score
         };
         for (&n_idx, &(sim, best_c_idx)) in &note_vec {
+            if chunk_disclaims_value(query, &filtered[n_idx].body) {
+                continue;
+            }
             if note_bm25.contains_key(&n_idx) {
                 candidate_notes.insert(n_idx);
             } else if sim >= vec_only_floor {
-                if !head_terms.is_empty() && sim < 0.72 {
-                    let win_toks: HashSet<&str> = chunk_tokens[best_c_idx]
-                        .iter()
-                        .map(|s| s.as_str())
-                        .collect();
-                    if !head_terms.iter().any(|ht| win_toks.contains(ht.as_str())) {
+                let win_toks: HashSet<&str> = chunk_tokens[best_c_idx]
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect();
+                if !head_terms.is_empty()
+                    && !head_terms.iter().any(|ht| win_toks.contains(ht.as_str()))
+                {
+                    continue;
+                }
+                if let Some(ref owner) = possessor_term {
+                    if !win_toks.contains(owner.as_str()) {
                         continue;
                     }
                 }

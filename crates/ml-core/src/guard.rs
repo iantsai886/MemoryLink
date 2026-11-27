@@ -34,7 +34,7 @@ impl SecretGuard {
                 ),
                 (
                     "AWS Access Key",
-                    Regex::new(r"\b(?:AKIA|ASIA)[0-9A-Z]{16,20}\b").unwrap(),
+                    Regex::new(r"\b(?:AKIA|ASIA)[0-9A-Z]{16,32}\b").unwrap(),
                 ),
                 (
                     "Slack Token",
@@ -120,7 +120,7 @@ impl SecretGuard {
         let re_card = RE_CARD_CANDIDATE
             .get_or_init(|| Regex::new(r"\b(?:\d[ \-]?){13,19}\b").unwrap());
         let re_b64 = RE_B64_CANDIDATE
-            .get_or_init(|| Regex::new(r"\b[A-Za-z0-9+/]{16,}={0,2}\b").unwrap());
+            .get_or_init(|| Regex::new(r"\b[A-Za-z0-9+/\-_]{16,}={0,2}\b").unwrap());
         let re_json_kv = RE_JSON_KV.get_or_init(|| {
             Regex::new(r#""([^"\\]{1,48})"\s*:\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|(\d{3,19}))"#)
                 .unwrap()
@@ -173,20 +173,18 @@ impl SecretGuard {
             })
             .into_owned();
 
-        // 3b. Base64-encoded secrets: decode candidate base64 tokens and redact if the decoded
-        //     UTF-8 payload triggers SecretGuard::scan or content redaction.
+        // 3b. Base64-encoded secrets (standard + URL-safe `-`/`_` alphabet, padded or unpadded):
+        //     decode candidate base64 tokens and redact if decoded UTF-8 triggers SecretGuard.
         if check_base64 {
             text = re_b64
                 .replace_all(&text, |caps: &regex::Captures| {
                     let raw = &caps[0];
-                    if raw.len() % 4 == 0 {
-                        if let Some(bytes) = decode_base64_strict(raw) {
-                            if let Ok(decoded) = std::str::from_utf8(&bytes) {
-                                if !Self::scan(decoded).is_empty()
-                                    || Self::redact_secrets_inner(decoded, false) != decoded
-                                {
-                                    return "[REDACTED:BASE64_SECRET]".to_string();
-                                }
+                    if let Some(bytes) = decode_base64_any(raw) {
+                        if let Ok(decoded) = std::str::from_utf8(&bytes) {
+                            if !Self::scan(decoded).is_empty()
+                                || Self::redact_secrets_inner(decoded, false) != decoded
+                            {
+                                return "[REDACTED:BASE64_SECRET]".to_string();
                             }
                         }
                     }
@@ -223,8 +221,15 @@ impl SecretGuard {
             let line = line_owned.as_str();
             let trimmed = line.trim();
 
-            // 4b. Handle pending next-line value after a bare secret label (e.g. `password:\n  secret`)
+            // 4b. Handle pending next-line value after a bare secret label (e.g. `password:\n  secret`),
+            //     preserving pending state across `#` / `//` comment lines.
             if let Some(tag) = pending_next_line_secret {
+                if (trimmed.starts_with('#') && !line.starts_with("##"))
+                    || trimmed.starts_with("//")
+                {
+                    out_lines.push(line.to_string());
+                    continue;
+                }
                 if !trimmed.is_empty()
                     && !trimmed.starts_with('#')
                     && !trimmed.starts_with("```")
@@ -312,9 +317,17 @@ impl SecretGuard {
                 table_secret_cols.clear();
             }
 
-            // 4d. Protect HTML comments (`<!-- ... -->`) from destructive line-level redaction
-            if trimmed.starts_with("<!--") && trimmed.ends_with("-->") {
-                out_lines.push(line.to_string());
+            // 4d. HTML comments (`<!-- ... -->`): redact labeled secrets inside while preserving delimiters
+            if trimmed.starts_with("<!--") && trimmed.ends_with("-->") && trimmed.len() >= 7 {
+                let inner = trimmed[4..trimmed.len() - 3].trim();
+                let redacted_inner = redact_labeled_line(inner);
+                if redacted_inner != inner {
+                    let indent_len = line.len() - line.trim_start().len();
+                    let indent = &line[..indent_len];
+                    out_lines.push(format!("{}<!-- {} -->", indent, redacted_inner));
+                } else {
+                    out_lines.push(line.to_string());
+                }
                 continue;
             }
 
@@ -386,24 +399,22 @@ fn luhn_valid(digits: &[u32]) -> bool {
     sum % 10 == 0
 }
 
-fn decode_base64_strict(input: &str) -> Option<Vec<u8>> {
-    let bytes = input.as_bytes();
-    if bytes.is_empty() || bytes.len() % 4 != 0 {
+fn decode_base64_any(input: &str) -> Option<Vec<u8>> {
+    let trimmed = input.trim_end_matches('=');
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 16 || bytes.len() % 4 == 1 {
         return None;
     }
     let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
     let mut val = 0u32;
     let mut bits = 0i32;
     for &b in bytes {
-        if b == b'=' {
-            break;
-        }
         let d = match b {
             b'A'..=b'Z' => b - b'A',
             b'a'..=b'z' => b - b'a' + 26,
             b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
             _ => return None,
         };
         val = (val << 6) | (d as u32);
@@ -610,8 +621,17 @@ fn is_prose_lhs(lhs: &str) -> bool {
     if prose_starts.iter().any(|p| lower.starts_with(p)) {
         return true;
     }
-    // Allow spaced single-letter labels like "P A S S W O R D", otherwise cap at 4 words
+    // Governance/meta nouns in a label indicate prose reminders/policies, not stored secrets
     let words: Vec<&str> = lower.split_whitespace().collect();
+    if words.iter().any(|w| {
+        matches!(
+            *w,
+            "reminder" | "policy" | "checklist" | "rotation" | "guide" | "rule" | "rules"
+        )
+    }) {
+        return true;
+    }
+    // Allow spaced single-letter labels like "P A S S W O R D", otherwise cap at 4 words
     if words.len() > 4 && !words.iter().all(|w| w.chars().count() == 1) {
         return true;
     }
