@@ -251,15 +251,63 @@ impl StudioServer {
             self.current_vault_path().display()
         );
 
-        for mut req in server.incoming_requests() {
-            if req.method() == &Method::Options {
-                let _ = req.respond(with_cors(Response::empty(StatusCode(204))));
-                continue;
+        self.serve_requests(&server, None)
+    }
+
+    /// Bind and run the production Studio HTTP request loop on a background thread with an
+    /// atomic shutdown handle (supports `port == 0` for race-free ephemeral loopback binding).
+    pub fn start_with_shutdown(
+        self,
+    ) -> anyhow::Result<(
+        std::net::SocketAddr,
+        Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<anyhow::Result<()>>,
+    )> {
+        let addr = format!("127.0.0.1:{}", self.port);
+        let server = Server::http(&addr)
+            .map_err(|e| anyhow::anyhow!("Failed to bind Studio server on {}: {}", addr, e))?;
+        let bound = server
+            .server_addr()
+            .to_ip()
+            .ok_or_else(|| anyhow::anyhow!("Bound server address is not IP"))?;
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shutdown_clone = Arc::clone(&shutdown);
+        let handle = std::thread::spawn(move || self.serve_requests(&server, Some(&shutdown_clone)));
+        Ok((bound, shutdown, handle))
+    }
+
+    fn serve_requests(
+        &self,
+        server: &Server,
+        shutdown: Option<&std::sync::atomic::AtomicBool>,
+    ) -> anyhow::Result<()> {
+        loop {
+            if let Some(flag) = shutdown {
+                if flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                match server.recv_timeout(std::time::Duration::from_millis(50)) {
+                    Ok(Some(req)) => self.handle_http_request(req),
+                    Ok(None) => continue,
+                    Err(_) => break,
+                }
+            } else {
+                match server.recv() {
+                    Ok(req) => self.handle_http_request(req),
+                    Err(_) => break,
+                }
             }
-            let resp = self.route(&mut req);
-            let _ = req.respond(with_cors(resp));
         }
         Ok(())
+    }
+
+    fn handle_http_request(&self, mut req: Request) {
+        if req.method() == &Method::Options {
+            let _ = req.respond(with_cors(Response::empty(StatusCode(204))));
+            return;
+        }
+        let resp = self.route(&mut req);
+        let _ = req.respond(with_cors(resp));
     }
 
     fn route(&self, req: &mut Request) -> Response<std::io::Cursor<Vec<u8>>> {
@@ -390,13 +438,23 @@ impl StudioServer {
             }
             (&Method::Get, "/api/notes") => {
                 let notes = vault.list_notes()?;
-                Ok(serde_json::to_value(notes)?)
+                let out: Vec<_> = if vault.config.secret_guard {
+                    notes.iter().map(ml_core::SecretGuard::redact_note).collect()
+                } else {
+                    notes
+                };
+                Ok(serde_json::to_value(out)?)
             }
             (&Method::Get, "/api/note") => {
                 let rel_path = query_param(query, "path")
                     .ok_or_else(|| anyhow::anyhow!("Missing ?path=..."))?;
                 let note = vault.read_note(&rel_path)?;
-                Ok(serde_json::to_value(note)?)
+                let out = if vault.config.secret_guard {
+                    ml_core::SecretGuard::redact_note(&note)
+                } else {
+                    note
+                };
+                Ok(serde_json::to_value(out)?)
             }
             (&Method::Post, "/api/note") => {
                 let body: CreateNoteBody = read_json(req)?;
@@ -415,11 +473,8 @@ impl StudioServer {
                 Ok(serde_json::to_value(report)?)
             }
             (&Method::Get, "/api/search") => {
-                let q = query_param(query, "q").unwrap_or_default();
-                let module = query_param(query, "module");
-                let notes = vault.list_notes()?;
-                let hits = SearchEngine::search(&notes, &q, module.as_deref(), 20, 220);
-                Ok(json!({ "query": q, "hits": hits }))
+                let resp = Self::execute_search(&vault, query)?;
+                Ok(serde_json::to_value(resp)?)
             }
             (&Method::Get, "/api/graph") => {
                 let notes = vault.list_notes()?;
@@ -575,6 +630,25 @@ impl StudioServer {
         }
     }
 
+    pub fn execute_search(
+        vault: &Vault,
+        query: &str,
+    ) -> anyhow::Result<ml_search::SearchResponse> {
+        let q = query_param(query, "q").unwrap_or_default();
+        let module = query_param(query, "module");
+        let use_embeddings = query_param(query, "embeddings").map(|v| v != "false" && v != "0");
+        let use_wiki_prior = query_param(query, "wiki_prior").map(|v| v != "false" && v != "0");
+        SearchEngine::search_vault(
+            vault,
+            &q,
+            module.as_deref(),
+            20,
+            220,
+            use_embeddings,
+            use_wiki_prior,
+        )
+    }
+
     fn serve_static(&self, req_path: &str) -> Response<std::io::Cursor<Vec<u8>>> {
         let clean = req_path.trim_start_matches('/');
         let target_key = if clean.is_empty() { "index.html" } else { clean };
@@ -697,6 +771,226 @@ mod tests {
     fn url_decode_handles_utf8_em_dash_and_cjk() {
         let encoded = "04_Memories%2FIan%20Tsai%20%E2%80%94%20%E5%80%8B%E4%BA%BA.md";
         assert_eq!(url_decode(encoded), "04_Memories/Ian Tsai — 個人.md");
+    }
+
+    fn http_request(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> anyhow::Result<(u16, String)> {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        let mut stream = TcpStream::connect(addr)?;
+        if let Some(b) = body {
+            write!(
+                stream,
+                "{} {} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                method,
+                path,
+                b.len(),
+                b
+            )?;
+        } else {
+            write!(
+                stream,
+                "{} {} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                method, path
+            )?;
+        }
+        stream.flush()?;
+        let mut raw_resp = String::new();
+        stream.read_to_string(&mut raw_resp)?;
+        let status = raw_resp
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let resp_body = raw_resp
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b.to_string())
+            .unwrap_or(raw_resp);
+        Ok((status, resp_body))
+    }
+
+    #[test]
+    fn privacy_gate_and_model_integrity_over_real_studio_server_clean_shutdown() -> anyhow::Result<()> {
+        let base = std::env::temp_dir().join(format!(
+            "memorylink_http_suite_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let tmp = base.join("good_vault");
+        let missing_vault_dir = base.join("missing_model_vault");
+        let tampered_vault_dir = base.join("tampered_model_vault");
+        let tampered_snap = base.join("tampered_snap");
+
+        let pinned_dir = std::env::var("MEMORYLINK_ONNX_MODEL_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                std::env::temp_dir()
+                    .join("memorylink_onnx_test_models")
+                    .join("models--Xenova--all-MiniLM-L6-v2")
+                    .join("snapshots")
+                    .join("751bff37182d3f1213fa05d7196b954e230abad9")
+            });
+        assert!(
+            pinned_dir.join("onnx").join("model_quantized.onnx").is_file(),
+            "Mandatory embeddings-on HTTP test requires pinned ONNX snapshot; run `cargo run -p ml-cli -- fetch-model`"
+        );
+
+        // 1. Setup good vault with clean note, secret note, and 00_Wiki_Raw note
+        let mut vault = Vault::init(&tmp, "HTTP Privacy", VaultScope::Personal, AutonomyMode::Autopilot)?;
+        vault.config.rag.offline = true;
+        vault.config.rag.model_path = Some(pinned_dir.to_string_lossy().to_string());
+        vault.config.save(&tmp.join(".memorylink").join("config.toml"))?;
+        std::fs::write(tmp.join("03_Knowledges").join("Allowed Note.md"), "# Allowed\nzephyrsrvprobe safe note.")?;
+        std::fs::write(
+            tmp.join("03_Knowledges").join("Canary Note.md"),
+            "# Canary\nzephyrcanaryprobe runbook.\n\
+             Password: CANARY_HTTP_PASS_5512\n\
+             IBAN: DE89370400440532013000\n\
+             secret: CANARY_HTTP_YAML_1122\n\
+             {\"user\":\"bob\",\"password\":\"CANARY_HTTP_JSON_3344\"}\n\
+             | **Password** | CANARY_HTTP_TABLE_5566 |\n\
+             password:\n\
+               CANARY_HTTP_NEXTLINE_7788\n\
+             password:\n\
+               # rotated monthly\n\
+               CANARY_R6_HTTP_COMMENT_1111\n\
+             Ｐａｓｓｗｏｒｄ：CANARY_HTTP_FW_9900\n\
+             cGFzc3dvcmQ9Q0FOQVJZX0hUVFBfQjY0\n\
+             cGFzc3dvcmQ9Pz8-YT8_\n\
+             <!-- password: CANARY_R6_HTTP_HTML_3333 -->\n",
+        )?;
+        std::fs::write(
+            tmp.join("03_Knowledges").join("Canary AWS.md"),
+            "# Canary AWS\nzephyrcanaryprobe keys AKIAIOSFODNN7EXAMPL17 AKIAIOSFODNN7EXAMPLE12345 ASIAIOSFODNN7EXAMPLE12345\n",
+        )?;
+        std::fs::write(tmp.join("03_Knowledges").join("Leaked Token.md"), "# Leaked\nzephyrsrvprobe sk-proj-abcdefghijklmnopqrstuvwxyz123456")?;
+        std::fs::write(tmp.join("00_Wiki_Raw").join("Raw Dump.md"), "# Raw\nzephyrsrvprobe excluded raw note.")?;
+
+        // 2. Setup offline missing-model vault
+        let mut mv = Vault::init(&missing_vault_dir, "Missing Model", VaultScope::Personal, AutonomyMode::Autopilot)?;
+        mv.config.rag.offline = true;
+        mv.config.rag.model_path = Some(base.join("does_not_exist").to_string_lossy().to_string());
+        mv.config.save(&missing_vault_dir.join(".memorylink").join("config.toml"))?;
+        std::fs::write(missing_vault_dir.join("03_Knowledges").join("Doc.md"), "# Doc\nzephyrsrvprobe fallback ok.")?;
+
+        // 3. Setup tampered-model vault (1 byte flipped in tokenizer_config.json)
+        std::fs::create_dir_all(tampered_snap.join("onnx"))?;
+        for rel in [
+            "onnx/model_quantized.onnx",
+            "tokenizer.json",
+            "config.json",
+            "special_tokens_map.json",
+            "tokenizer_config.json",
+        ] {
+            std::fs::copy(pinned_dir.join(rel), tampered_snap.join(rel))?;
+        }
+        let tc = tampered_snap.join("tokenizer_config.json");
+        let mut tc_bytes = std::fs::read(&tc)?;
+        tc_bytes[0] ^= 0xFF;
+        std::fs::write(&tc, &tc_bytes)?;
+
+        let mut tv = Vault::init(&tampered_vault_dir, "Tampered Model", VaultScope::Personal, AutonomyMode::Autopilot)?;
+        tv.config.rag.offline = true;
+        tv.config.rag.model_path = Some(tampered_snap.to_string_lossy().to_string());
+        tv.config.save(&tampered_vault_dir.join(".memorylink").join("config.toml"))?;
+        std::fs::write(tampered_vault_dir.join("03_Knowledges").join("Doc.md"), "# Doc\nzephyrsrvprobe fallback ok.")?;
+
+        // Bind atomically on port 0 (zero port-binding race) with clean shutdown handle
+        let (addr, shutdown, handle) = StudioServer::new(tmp.clone(), None, 0).start_with_shutdown()?;
+
+        // A) Good vault: embeddings=false and embeddings=true
+        for query_str in [
+            "/api/search?q=zephyrsrvprobe&embeddings=false",
+            "/api/search?q=zephyrsrvprobe&embeddings=true",
+        ] {
+            let (status, body) = http_request(addr, "GET", query_str, None)?;
+            assert_eq!(status, 200, "unexpected HTTP status for {}: {}", query_str, body);
+            assert!(body.contains("03_Knowledges/Allowed Note.md"));
+            assert!(!body.contains("Leaked Token.md"));
+            assert!(!body.contains("Raw Dump.md"));
+            assert!(!body.contains("sk-proj-"));
+            let parsed: ml_search::SearchResponse = serde_json::from_str(&body)?;
+            if query_str.contains("embeddings=true") {
+                assert_eq!(parsed.retrieval_mode, "hybrid");
+            }
+            let pkt = SearchEngine::packet_from_response(parsed, 1000);
+            assert_eq!(pkt.citations, vec!["03_Knowledges/Allowed Note.md"]);
+            assert!(!pkt.formatted_context.contains("Leaked Token.md"));
+        }
+        let cache_raw = std::fs::read_to_string(tmp.join(".memorylink").join("embeddings").join("index.json"))?;
+        assert!(cache_raw.contains("03_Knowledges/Allowed Note.md"));
+        assert!(!cache_raw.contains("Leaked Token.md"));
+        assert!(!cache_raw.contains("Raw Dump.md"));
+        assert!(!cache_raw.contains("CANARY_HTTP_PASS_5512"));
+        assert!(!cache_raw.contains("DE89370400440532013000"));
+
+        // A2) Canary redaction across HTTP /api/search, /api/note, and /api/notes (all 7 r5 leak formats)
+        let http_canaries = [
+            "CANARY_HTTP_PASS_5512",
+            "DE89370400440532013000",
+            "CANARY_HTTP_YAML_1122",
+            "CANARY_HTTP_JSON_3344",
+            "CANARY_HTTP_TABLE_5566",
+            "AKIAIOSFODNN7EXAMPL17",
+            "AKIAIOSFODNN7EXAMPLE12345",
+            "ASIAIOSFODNN7EXAMPLE12345",
+            "CANARY_HTTP_NEXTLINE_7788",
+            "CANARY_R6_HTTP_COMMENT_1111",
+            "CANARY_HTTP_FW_9900",
+            "cGFzc3dvcmQ9Q0FOQVJZX0hUVFBfQjY0",
+            "cGFzc3dvcmQ9Pz8-YT8_",
+            "CANARY_R6_HTTP_HTML_3333",
+        ];
+        for ep in [
+            "/api/search?q=zephyrcanaryprobe&embeddings=true",
+            "/api/note?path=03_Knowledges%2FCanary%20Note.md",
+            "/api/note?path=03_Knowledges%2FCanary%20AWS.md",
+            "/api/notes",
+        ] {
+            let (st_c, body_c) = http_request(addr, "GET", ep, None)?;
+            assert_eq!(st_c, 200, "unexpected status for {}: {}", ep, body_c);
+            for canary in http_canaries {
+                assert!(!body_c.contains(canary), "{} leaked canary '{}': {}", ep, canary, body_c);
+            }
+            assert!(body_c.contains("[REDACTED:"), "{} missing [REDACTED: placeholder: {}", ep, body_c);
+        }
+
+        // B) Missing-model vault: embeddings=false -> 200; embeddings=true -> 400 with sanitized error code
+        let switch_missing = serde_json::json!({ "path": missing_vault_dir.to_string_lossy() }).to_string();
+        let (st, _) = http_request(addr, "POST", "/api/vaults/switch", Some(&switch_missing))?;
+        assert_eq!(st, 200);
+        let (st_bm25, body_bm25) = http_request(addr, "GET", "/api/search?q=zephyrsrvprobe&embeddings=false", None)?;
+        assert_eq!(st_bm25, 200);
+        assert!(body_bm25.contains("03_Knowledges/Doc.md"));
+        let (st_emb, body_emb) = http_request(addr, "GET", "/api/search?q=zephyrsrvprobe&embeddings=true", None)?;
+        assert_eq!(st_emb, 400);
+        assert!(body_emb.contains("MODEL_OFFLINE_MISSING"), "got: {}", body_emb);
+        assert!(!body_emb.contains(":\\") && !body_emb.contains("does_not_exist"), "leaked path: {}", body_emb);
+
+        // C) Tampered-model vault: embeddings=false -> 200; embeddings=true -> 400 with sanitized error code
+        let switch_tampered = serde_json::json!({ "path": tampered_vault_dir.to_string_lossy() }).to_string();
+        let (st2, _) = http_request(addr, "POST", "/api/vaults/switch", Some(&switch_tampered))?;
+        assert_eq!(st2, 200);
+        let (st_t_bm25, body_t_bm25) = http_request(addr, "GET", "/api/search?q=zephyrsrvprobe&embeddings=false", None)?;
+        assert_eq!(st_t_bm25, 200);
+        assert!(body_t_bm25.contains("03_Knowledges/Doc.md"));
+        let (st_t_emb, body_t_emb) = http_request(addr, "GET", "/api/search?q=zephyrsrvprobe&embeddings=true", None)?;
+        assert_eq!(st_t_emb, 400);
+        assert!(body_t_emb.contains("MODEL_INTEGRITY_ERROR"), "got: {}", body_t_emb);
+        assert!(!body_t_emb.contains(":\\") && !body_t_emb.contains("tampered_snap"), "leaked path: {}", body_t_emb);
+
+        // Cleanly shut down server thread and join
+        shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+        handle.join().expect("server thread panicked")?;
+
+        let _ = std::fs::remove_dir_all(&base);
+        Ok(())
     }
 }
 

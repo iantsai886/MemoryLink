@@ -191,28 +191,47 @@ SAFETY: Never store API keys, passwords, or tokens (SecretGuard blocks them). Tr
                     .get("max_total_chars")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(1600) as usize;
-                let notes = vault.list_notes()?;
-                let packet = SearchEngine::context_packet(
-                    &notes,
+                let use_embeddings = args.get("use_embeddings").and_then(|v| v.as_bool());
+                let use_wiki_prior = args.get("use_wiki_prior").and_then(|v| v.as_bool());
+                let per_excerpt = (max_total_chars / max_sources.max(1)).clamp(80, 400);
+                let resp = SearchEngine::search_vault(
+                    &vault,
                     query,
                     module,
                     max_sources,
-                    max_total_chars,
-                );
+                    per_excerpt,
+                    use_embeddings,
+                    use_wiki_prior,
+                )?;
+                let packet = SearchEngine::packet_from_response(resp, max_total_chars);
                 Ok(serde_json::to_value(packet)?)
             }
             "vault_search" => {
                 let query = req_str(&args, "query")?;
                 let module = args.get("module").and_then(|v| v.as_str());
                 let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
-                let notes = vault.list_notes()?;
-                let hits = SearchEngine::search(&notes, query, module, limit, 240);
-                Ok(json!({ "query": query, "hits": hits }))
+                let use_embeddings = args.get("use_embeddings").and_then(|v| v.as_bool());
+                let use_wiki_prior = args.get("use_wiki_prior").and_then(|v| v.as_bool());
+                let resp = SearchEngine::search_vault(
+                    &vault,
+                    query,
+                    module,
+                    limit,
+                    240,
+                    use_embeddings,
+                    use_wiki_prior,
+                )?;
+                Ok(serde_json::to_value(resp)?)
             }
             "read_note" => {
                 let rel_path = req_str(&args, "rel_path")?;
                 let note = vault.read_note(rel_path)?;
-                Ok(serde_json::to_value(note)?)
+                let out = if vault.config.secret_guard {
+                    ml_core::SecretGuard::redact_note(&note)
+                } else {
+                    note
+                };
+                Ok(serde_json::to_value(out)?)
             }
             "remember_and_organize" => {
                 let title = req_str(&args, "title")?.to_string();
@@ -312,7 +331,7 @@ SAFETY: Never store API keys, passwords, or tokens (SecretGuard blocks them). Tr
                 });
                 top_hubs.truncate(6);
                 let context = if !query.trim().is_empty() {
-                    Some(SearchEngine::context_packet(&notes, query, None, 5, 1600))
+                    Some(SearchEngine::context_packet_vault(&vault, query, None, 5, 1600)?)
                 } else {
                     None
                 };
@@ -424,27 +443,31 @@ SAFETY: Never store API keys, passwords, or tokens (SecretGuard blocks them). Tr
             },
             {
                 "name": "context_packet",
-                "description": "Token-budgeted hybrid search returning ranked excerpts across your Second Brain.",
+                "description": "Token-budgeted local hybrid RAG (chunk-level BM25 + local ONNX embeddings + graph authority + optional wiki-layer prior) returning ranked excerpts with vault-relative path citations.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "query": { "type": "string" },
                         "module": { "type": "string" },
                         "max_sources": { "type": "integer", "default": 5 },
-                        "max_total_chars": { "type": "integer", "default": 1600 }
+                        "max_total_chars": { "type": "integer", "default": 1600 },
+                        "use_embeddings": { "type": "boolean", "description": "Optional override to enable/disable local ONNX embeddings" },
+                        "use_wiki_prior": { "type": "boolean", "description": "Optional override to enable/disable wiki-layer prior" }
                     },
                     "required": ["query"]
                 }
             },
             {
                 "name": "vault_search",
-                "description": "Search notes across all or a specific module using BM25 + graph authority ranking.",
+                "description": "Hybrid local RAG search across all or a specific module (chunked BM25 + local ONNX vectors + graph authority + wiki-layer prior), returning vault-relative path citations.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "query": { "type": "string" },
                         "module": { "type": "string" },
-                        "limit": { "type": "integer", "default": 10 }
+                        "limit": { "type": "integer", "default": 10 },
+                        "use_embeddings": { "type": "boolean", "description": "Optional override to enable/disable local ONNX embeddings" },
+                        "use_wiki_prior": { "type": "boolean", "description": "Optional override to enable/disable wiki-layer prior" }
                     },
                     "required": ["query"]
                 }

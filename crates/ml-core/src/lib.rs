@@ -6,8 +6,8 @@ pub mod snapshot;
 pub mod vault;
 
 pub use config::{
-    AiPermissionRule, AutonomyMode, LlmConfig, MemoryType, ModuleDefinition, VaultConfig,
-    VaultScope,
+    AiPermissionRule, AutonomyMode, LlmConfig, MemoryType, ModuleDefinition, RagConfig,
+    VaultConfig, VaultScope,
 };
 pub use guard::SecretGuard;
 pub use handoff::{HandoffMailbox, HandoffMessage, SendHandoffRequest};

@@ -17,6 +17,9 @@ use std::path::PathBuf;
     about = "MemoryLink: Modular, Obsidian-compatible, auto-organizing Second Brain hub for all AIs"
 )]
 struct Cli {
+    /// Emit verbose local diagnostics (including model paths/digests) to stderr
+    #[arg(long, global = true)]
+    debug: bool,
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -94,7 +97,7 @@ enum Commands {
         #[arg(long)]
         confirm: bool,
     },
-    /// Search across your Second Brain using BM25 + graph authority ranking
+    /// Search across your Second Brain using local hybrid RAG (BM25 + ONNX vectors + graph + wiki prior)
     Search {
         query: String,
         #[arg(long, default_value = ".")]
@@ -103,6 +106,15 @@ enum Commands {
         module: Option<String>,
         #[arg(long, default_value_t = 8)]
         limit: usize,
+        /// Disable local ONNX vector embeddings (fall back to BM25 + graph)
+        #[arg(long)]
+        no_embeddings: bool,
+        /// Disable wiki-layer prior (00 MAP / 00 INDEX or native MOC notes)
+        #[arg(long)]
+        no_wiki_prior: bool,
+        /// Print human-readable cited excerpts instead of JSON
+        #[arg(long)]
+        cited: bool,
     },
     /// Export the Knowledge Graph (JSON or Mermaid diagram)
     Graph {
@@ -184,6 +196,12 @@ enum Commands {
         #[arg(long)]
         static_dir: Option<PathBuf>,
     },
+    /// Download and SHA-256-verify the pinned local ONNX embedding model snapshot
+    FetchModel {
+        /// Optional target cache directory (defaults to %TEMP%/memorylink_onnx_test_models)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
 }
 
 fn open_in_browser(url: &str) {
@@ -229,6 +247,9 @@ fn launch_studio(vault: PathBuf, port: u16, static_dir: Option<PathBuf>, auto_op
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    if cli.debug {
+        std::env::set_var("MEMORYLINK_DEBUG", "1");
+    }
     let Some(command) = cli.command else {
         // Double-click mode: auto-select vault next to MemoryLink.exe and open Studio UI!
         let exe_dir = std::env::current_exe()
@@ -296,11 +317,29 @@ fn main() -> anyhow::Result<()> {
             vault,
             module,
             limit,
+            no_embeddings,
+            no_wiki_prior,
+            cited,
         } => {
             let v = Vault::open(&vault)?;
-            let notes = v.list_notes()?;
-            let hits = SearchEngine::search(&notes, &query, module.as_deref(), limit, 200);
-            println!("{}", serde_json::to_string_pretty(&hits)?);
+            let resp = SearchEngine::search_vault(
+                &v,
+                &query,
+                module.as_deref(),
+                limit,
+                200,
+                if no_embeddings { Some(false) } else { None },
+                if no_wiki_prior { Some(false) } else { None },
+            )?;
+            if cited {
+                if resp.hits.is_empty() {
+                    println!("No matching notes found.");
+                } else {
+                    println!("{}", ml_search::format_cited_context(&resp.hits));
+                }
+            } else {
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            }
         }
         Commands::Graph { vault, mermaid } => {
             let v = Vault::open(&vault)?;
@@ -402,6 +441,17 @@ fn main() -> anyhow::Result<()> {
             static_dir,
         } => {
             launch_studio(vault, port, static_dir, true)?;
+        }
+        Commands::FetchModel { dir } => {
+            let target = dir.unwrap_or_else(|| {
+                std::env::temp_dir().join("memorylink_onnx_test_models")
+            });
+            let snap = ml_search::embed::OnnxEmbedder::ensure_pinned_snapshot(&target)?;
+            println!(
+                "Verified pinned ONNX snapshot ({}) ready at {}",
+                ml_search::embed::PINNED_MINILM_REVISION,
+                snap.display()
+            );
         }
     }
     Ok(())
